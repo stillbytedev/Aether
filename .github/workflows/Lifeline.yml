@@ -404,6 +404,9 @@ jobs:
               private lateinit var searchNavBtn: Button
               private val recentlyClosed = mutableListOf<Tab>()
               private var backgroundedAt = 0L
+              private lateinit var menuOverlay: View
+              private lateinit var menuSheet: View
+              private lateinit var menuGrid: LinearLayout
 
               private val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
               private val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -454,6 +457,11 @@ jobs:
                   settingsScroll = findViewById(R.id.settingsScroll)
                   settingsContainer = findViewById(R.id.settingsContainer)
                   lockOverlay = findViewById(R.id.lockOverlay)
+                  menuOverlay = findViewById(R.id.menuOverlay)
+                  menuSheet = findViewById(R.id.menuSheet)
+                  menuGrid = findViewById(R.id.menuGrid)
+                  findViewById<View>(R.id.menuScrim).setOnClickListener { hideMenu() }
+                  findViewById<Button>(R.id.menuClose).setOnClickListener { hideMenu() }
                   homeNavBtn = findViewById(R.id.homeNavBtn)
                   bookmarksNavBtn = findViewById(R.id.bookmarksNavBtn)
                   searchNavBtn = findViewById(R.id.searchNavBtn)
@@ -564,6 +572,10 @@ jobs:
               }
 
               override fun onBackPressed() {
+                  if (menuOverlay.visibility == View.VISIBLE) {
+                      hideMenu()
+                      return
+                  }
                   if (tabSwitcher.visibility == View.VISIBLE) {
                       hideTabSwitcher()
                       return
@@ -813,35 +825,139 @@ jobs:
 
               // ---------- Menu ----------
 
-              private fun showMenu() {
-                  val tab = current
-                  val items: List<Pair<String, () -> Unit>> = listOf(
-                      "New tab" to { createTab(null, isPrivate = false, select = true) },
-                      "New private tab" to { createTab(null, isPrivate = true, select = true) },
-                      "Find in page" to { openFindBar() },
-                      "Bookmarks" to { showBookmarks() },
-                      (if (store.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark") to { toggleBookmark() },
-                      "History" to { showHistory() },
-                      "Saved passwords" to { showSavedPasswords() },
-                      "Security dashboard" to { showDashboard() },
-                      "Settings" to { showSettings() },
-                      "Reopen closed tab" to { reopenClosedTab() },
-                      "Back" to { if (current.canGoBack) current.session.goBack() },
-                      "Forward" to { if (current.canGoForward) current.session.goForward() },
-                      "Share page" to { sharePage() },
-                      (if (tab.desktop) "Use mobile site" else "Use desktop site") to { toggleDesktop() },
-                      (if (isWebDark()) "Dark web pages: on" else "Dark web pages: off") to { toggleDarkMode() },
-                      (if (store.blockTrackers) "Tracker blocking: on" else "Tracker blocking: off") to { toggleTrackers() },
-                      "Install ad blocker" to { installAdBlocker() },
-                      "Search engine: ${BrowserStore.ENGINE_NAMES[store.searchEngine]}" to { showSearchEngines() },
-                      "Close tab" to { closeTab(current) }
-                  )
+              // ---------- Menu sheet ----------
 
-                  AlertDialog.Builder(this)
-                      .setTitle("Menu")
-                      .setItems(items.map { it.first }.toTypedArray<CharSequence>()) { _, which ->
-                          items[which].second()
+              private class MenuItem(
+                  val label: String,
+                  val icon: Int,
+                  val tint: Int,
+                  val enabled: Boolean = true,
+                  val action: () -> Unit = {}
+              )
+
+              private fun menuItems(): List<MenuItem> {
+                  val tab = current
+                  val primary = R.color.leaf_primary
+                  val muted = R.color.leaf_muted
+                  val bookmarkLabel = if (store.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark"
+                  return listOf(
+                      MenuItem("New tab", R.drawable.ic_add, primary) { createTab(null, isPrivate = false, select = true) },
+                      MenuItem("New private tab", R.drawable.ic_shield, R.color.leaf_private) {
+                          createTab(null, isPrivate = true, select = true)
+                      },
+                      MenuItem("Find in page", R.drawable.ic_search, primary) { openFindBar() },
+                      MenuItem("Reader mode", R.drawable.ic_reader, muted, enabled = false),
+                      MenuItem("Dark site", R.drawable.ic_moon, primary) { toggleDarkMode() },
+                      MenuItem("Desktop site", R.drawable.ic_desktop, primary) { toggleDesktop() },
+                      MenuItem("Save as PDF", R.drawable.ic_download, muted, enabled = false),
+                      MenuItem(bookmarkLabel, R.drawable.ic_bookmark, primary) { toggleBookmark() },
+                      MenuItem("Bookmarks", R.drawable.ic_bookmark, primary) { showBookmarks() },
+                      MenuItem("History", R.drawable.ic_history, primary) { showHistory() },
+                      MenuItem("Autofill", R.drawable.ic_key, primary) { showSavedPasswords() },
+                      MenuItem("Share page", R.drawable.ic_share, primary) { sharePage() },
+                      MenuItem("Reopen closed tab", R.drawable.ic_refresh, primary) { reopenClosedTab() },
+                      MenuItem("Security check", R.drawable.ic_shield, primary) { securityCheck() },
+                      MenuItem("Privacy dashboard", R.drawable.ic_shield, primary) { showDashboard() },
+                      MenuItem("Settings", R.drawable.ic_settings, primary) { showSettings() },
+                      MenuItem("Downloads", R.drawable.ic_download, muted, enabled = false),
+                      MenuItem("Close tab", R.drawable.ic_clear, primary) { closeTab(current) },
+                      MenuItem("About", R.drawable.ic_info, primary) { showAbout() }
+                  )
+              }
+
+              private fun showMenu() {
+                  menuGrid.removeAllViews()
+                  menuItems().chunked(3).forEach { row ->
+                      val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      row.forEach { item ->
+                          line.addView(
+                              menuTile(item),
+                              LinearLayout.LayoutParams(0, wrapContent, 1f).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }
+                          )
                       }
+                      repeat(3 - row.size) { line.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f)) }
+                      menuGrid.addView(line, LinearLayout.LayoutParams(matchParent, wrapContent))
+                  }
+
+                  fadeIn(menuOverlay)
+                  if (ValueAnimator.areAnimatorsEnabled()) {
+                      menuSheet.translationY = resources.displayMetrics.heightPixels.toFloat()
+                      menuSheet.animate().translationY(0f).setDuration(220).start()
+                  } else {
+                      menuSheet.translationY = 0f
+                  }
+              }
+
+              private fun hideMenu() {
+                  menuOverlay.visibility = View.GONE
+              }
+
+              private fun menuTile(item: MenuItem): View {
+                  val tile = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      background = getDrawable(R.drawable.bg_menu_tile)
+                      setPadding(dp(8), dp(14), dp(8), dp(12))
+                      isEnabled = item.enabled
+                      isClickable = item.enabled
+                      alpha = if (item.enabled) 1f else 0.45f
+                      if (item.enabled) {
+                          setOnClickListener {
+                              haptic(it)
+                              hideMenu()
+                              item.action()
+                          }
+                      }
+                  }
+                  tile.addView(
+                      ImageView(this).apply {
+                          setImageResource(item.icon)
+                          imageTintList = ColorStateList.valueOf(getColor(item.tint))
+                          contentDescription = item.label
+                      },
+                      LinearLayout.LayoutParams(dp(24), dp(24))
+                  )
+                  tile.addView(
+                      TextView(this).apply {
+                          text = if (item.enabled) item.label else "${item.label}\nComing soon"
+                          textSize = 13f
+                          gravity = Gravity.CENTER
+                          setTextColor(getColor(R.color.leaf_on_surface))
+                      },
+                      LinearLayout.LayoutParams(wrapContent, wrapContent).apply { topMargin = dp(8) }
+                  )
+                  return tile
+              }
+
+              private fun securityCheck() {
+                  val url = current.url
+                  if (url.isBlank()) {
+                      toast("Open a website first")
+                      return
+                  }
+                  val assessment = LookalikeDetector.assess(url)
+                  val verdict = if (assessment.isSuspicious) {
+                      "Warning: ${assessment.description}. Check the address before you sign in."
+                  } else {
+                      "No lookalike warning for this address."
+                  }
+                  val connection = if (url.startsWith("https://")) {
+                      "The connection is encrypted (HTTPS)."
+                  } else {
+                      "The connection is not encrypted (HTTP)."
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Security check")
+                      .setMessage("$verdict\n\n$connection")
+                      .setPositiveButton("OK", null)
+                      .show()
+              }
+
+              private fun showAbout() {
+                  AlertDialog.Builder(this)
+                      .setTitle("GhostLeaf 0.1.0")
+                      .setMessage("A privacy-focused browser built on GeckoView.\nShield engine: Leafshield.")
+                      .setPositiveButton("OK", null)
                       .show()
               }
 
@@ -1624,7 +1740,7 @@ jobs:
                       settingsRow(card, "App lock", "Unlock GhostLeaf with biometrics or your screen lock",
                           settingsSwitch(store.appLock) { store.appLock = it }, null)
                       settingsRow(card, "Lock after", "How long GhostLeaf can stay in the background",
-                          valueLabel(lockLabel()), null) {
+                          valueLabel(lockLabel())) {
                           store.lockTimeoutSec = nextLockTimeout(store.lockTimeoutSec)
                           renderSettings()
                       }
@@ -1969,12 +2085,38 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_menu_tile.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface_variant" />
+              <stroke android:width="1dp" android:color="@color/leaf_surface_variant" />
+              <corners android:radius="18dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/bg_pill.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <shape xmlns:android="http://schemas.android.com/apk/res/android"
               android:shape="rectangle">
               <solid android:color="@color/leaf_surface_variant" />
               <corners android:radius="24dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_sheet.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface" />
+              <stroke android:width="1dp" android:color="@color/leaf_surface_variant" />
+              <corners
+                  android:topLeftRadius="28dp"
+                  android:topRightRadius="28dp"
+                  android:bottomLeftRadius="0dp"
+                  android:bottomRightRadius="0dp" />
           </shape>
           MINIBROWSER_EOF
 
@@ -2031,6 +2173,17 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_add.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M19,13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_back.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2064,6 +2217,28 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_desktop.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M20,3H4c-1.1,0 -2,0.9 -2,2v11c0,1.1 0.9,2 2,2h3l-1,1v1h12v-1l-1,-1h3c1.1,0 2,-0.9 2,-2V5c0,-1.1 -0.9,-2 -2,-2zm0,13H4V5h16v11z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_download.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M19,9h-4V3H9v6H5l7,7 7,-7zM5,18v2h14v-2H5z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_forward.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2075,6 +2250,17 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_history.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M13,3c-4.97,0 -9,4.03 -9,9H1l3.89,3.89 0.07,0.14L9,12H6c0,-3.87 3.13,-7 7,-7s7,3.13 7,7 -3.13,7 -7,7c-1.93,0 -3.68,-0.79 -4.94,-2.06l-1.42,1.42C8.27,19.99 10.51,21 13,21c4.97,0 9,-4.03 9,-9s-4.03,-9 -9,-9zm-1,5v5l4.28,2.54 0.72,-1.21 -3.5,-2.08V8H12z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_home.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2082,6 +2268,28 @@ jobs:
               android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FF000000"
                   android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_info.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zm1,15h-2v-6h2v6zm0,-8h-2V7h2v2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_key.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12.65,10C11.83,7.67 9.61,6 7,6c-3.31,0 -6,2.69 -6,6s2.69,6 6,6c2.61,0 4.83,-1.67 5.65,-4H17v4h4v-4h2v-4H12.65zM7,14c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2z" />
           </vector>
           MINIBROWSER_EOF
 
@@ -2108,6 +2316,17 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_moon.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,3c-4.97,0 -9,4.03 -9,9s4.03,9 9,9 9,-4.03 9,-9c0,-0.46 -0.04,-0.92 -0.1,-1.36 -0.98,1.37 -2.58,2.26 -4.4,2.26 -3.03,0 -5.5,-2.47 -5.5,-5.5 0,-1.82 0.89,-3.42 2.26,-4.4C12.92,3.04 12.46,3 12,3z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_more.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2115,6 +2334,17 @@ jobs:
               android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FF000000"
                   android:pathData="M12,8c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,16c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_reader.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M21,5c-1.11,-0.35 -2.33,-0.5 -3.5,-0.5 -1.95,0 -4.05,0.4 -5.5,1.5 -1.45,-1.1 -3.55,-1.5 -5.5,-1.5S2.45,4.9 1,6v14.65c0,0.25 0.25,0.5 0.5,0.5 0.1,0 0.15,-0.05 0.25,-0.05C3.1,20.45 5.05,20 6.5,20c1.95,0 4.05,0.4 5.5,1.5 1.35,-0.85 3.8,-1.5 5.5,-1.5 1.65,0 3.35,0.3 4.75,1.05 0.1,0.05 0.15,0.05 0.25,0.05 0.25,0 0.5,-0.25 0.5,-0.5V6c-0.6,-0.45 -1.25,-0.75 -2,-1zm0,13.5c-1.1,-0.35 -2.3,-0.5 -3.5,-0.5 -1.7,0 -4.15,0.65 -5.5,1.5V8c1.35,-0.85 3.8,-1.5 5.5,-1.5 1.2,0 2.4,0.15 3.5,0.5v11.5z" />
           </vector>
           MINIBROWSER_EOF
 
@@ -2137,6 +2367,28 @@ jobs:
               android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FF000000"
                   android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_settings.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94s-0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94l-0.36,-2.54c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41l-0.36,2.54c-0.59,0.24 -1.13,0.57 -1.62,0.94l-2.39,-0.96c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87c-0.12,0.21 -0.08,0.47 0.12,0.61l2.03,1.58c-0.05,0.3 -0.09,0.63 -0.09,0.94s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61l-2.01,-1.58zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_share.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M18,16.08c-0.76,0 -1.44,0.3 -1.96,0.77L8.91,12.7c0.05,-0.23 0.09,-0.46 0.09,-0.7s-0.04,-0.47 -0.09,-0.7l7.05,-4.11c0.54,0.5 1.25,0.81 2.04,0.81 1.66,0 3,-1.34 3,-3s-1.34,-3 -3,-3 -3,1.34 -3,3c0,0.24 0.04,0.47 0.09,0.7L8.04,9.81C7.5,9.31 6.79,9 6,9c-1.66,0 -3,1.34 -3,3s1.34,3 3,3c0.79,0 1.5,-0.31 2.04,-0.81l7.12,4.16c-0.05,0.21 -0.08,0.43 -0.08,0.65 0,1.61 1.31,2.92 2.92,2.92 1.61,0 2.92,-1.31 2.92,-2.92s-1.31,-2.92 -2.92,-2.92z" />
           </vector>
           MINIBROWSER_EOF
 
@@ -2631,6 +2883,77 @@ jobs:
                       android:stateListAnimator="@null" />
               </LinearLayout>
               </LinearLayout>
+
+              <!-- Menu sheet: grid of actions over a dimmed page -->
+              <FrameLayout
+                  android:id="@+id/menuOverlay"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:visibility="gone">
+
+                  <View
+                      android:id="@+id/menuScrim"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:background="#B3000000" />
+
+                  <LinearLayout
+                      android:id="@+id/menuSheet"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:layout_marginTop="96dp"
+                      android:background="@drawable/bg_sheet"
+                      android:orientation="vertical"
+                      android:paddingStart="@dimen/spacing_lg"
+                      android:paddingEnd="@dimen/spacing_lg"
+                      android:paddingTop="@dimen/spacing_lg"
+                      android:paddingBottom="@dimen/spacing_md">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal"
+                          android:gravity="center_vertical">
+
+                          <TextView
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="Menu"
+                              android:textColor="@color/leaf_primary"
+                              android:textSize="22sp"
+                              android:textStyle="bold" />
+
+                          <Button
+                              android:id="@+id/menuClose"
+                              android:layout_width="@dimen/touch_target"
+                              android:layout_height="@dimen/touch_target"
+                              android:background="?android:attr/selectableItemBackgroundBorderless"
+                              android:drawableTop="@drawable/ic_clear"
+                              android:drawableTint="@color/icon_tint"
+                              android:contentDescription="Close menu"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:padding="0dp"
+                              android:text=""
+                              android:stateListAnimator="@null" />
+                      </LinearLayout>
+
+                      <ScrollView
+                          android:layout_width="match_parent"
+                          android:layout_height="0dp"
+                          android:layout_weight="1">
+
+                          <LinearLayout
+                              android:id="@+id/menuGrid"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:paddingTop="@dimen/spacing_sm"
+                              android:paddingBottom="@dimen/spacing_lg" />
+                      </ScrollView>
+                  </LinearLayout>
+              </FrameLayout>
 
               <!-- Lock screen: covers everything until the user unlocks -->
               <FrameLayout

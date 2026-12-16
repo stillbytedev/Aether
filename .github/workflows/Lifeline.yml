@@ -1,0 +1,3052 @@
+name: Android Build (all-in-one)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Create project and build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Write all project files
+        shell: bash
+        run: |
+          mkdir -p "app"
+          cat > "app/build.gradle.kts" << 'MINIBROWSER_EOF'
+          plugins {
+              id("com.android.application")
+          }
+
+          // GeckoView release channel, Firefox 162 line (released 2026-12-08).
+          // "162.0.+" resolves to the newest 162.0.x build. Pin an exact version for reproducible builds.
+          val geckoVersion = "162.0.+"
+
+          android {
+              namespace = "com.ghostleaf.browser"
+              compileSdk {
+                  version = release(37) {
+                      minorApiLevel = 2
+                  }
+              }
+
+              defaultConfig {
+                  applicationId = "com.ghostleaf.browser"
+                  minSdk = 33
+                  targetSdk = 37
+                  versionCode = 1
+                  versionName = "0.1.0"
+
+                  ndk {
+                      abiFilters += listOf("arm64-v8a")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation("org.mozilla.geckoview:geckoview:$geckoVersion")
+              implementation(project(":leafshield"))
+          }
+
+          // Keep Kotlin stdlib on the version the built-in Kotlin compiler (2.2.0) expects.
+          configurations.all {
+              resolutionStrategy.eachDependency {
+                  if (requested.group == "org.jetbrains.kotlin" && requested.name.startsWith("kotlin-stdlib")) {
+                      useVersion("2.2.0")
+                  }
+              }
+          }
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main"
+          cat > "app/src/main/AndroidManifest.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.GhostLeaf">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="http" />
+                          <data android:scheme="https" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/java/com/ghostleaf/browser"
+          cat > "app/src/main/java/com/ghostleaf/browser/BrowserStore.kt" << 'MINIBROWSER_EOF'
+          package com.ghostleaf.browser
+
+          import android.content.Context
+          import org.mozilla.geckoview.ContentBlocking
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.URLEncoder
+          import java.util.UUID
+
+          /** Persists bookmarks, history, saved logins and settings using SharedPreferences. */
+          class BrowserStore(context: Context) {
+
+              data class Entry(val title: String, val url: String)
+
+              data class SavedLogin(
+                  val guid: String,
+                  val origin: String,
+                  val username: String,
+                  val password: String
+              )
+
+              companion object {
+                  const val ENGINE_DDG = 0
+                  const val ENGINE_GOOGLE = 1
+                  const val ENGINE_BRAVE = 2
+
+                  val ENGINE_NAMES: Array<CharSequence> = arrayOf("DuckDuckGo", "Google", "Brave Search")
+                  private val ENGINE_URLS = arrayOf(
+                      "https://duckduckgo.com/?q=",
+                      "https://www.google.com/search?q=",
+                      "https://search.brave.com/search?q="
+                  )
+                  private const val MAX_HISTORY = 300
+              }
+
+              private val prefs = context.getSharedPreferences("minibrowser", Context.MODE_PRIVATE)
+
+              var searchEngine: Int
+                  get() = prefs.getInt("engine", ENGINE_DDG)
+                  set(value) { prefs.edit().putInt("engine", value).apply() }
+
+              var blockTrackers: Boolean
+                  get() = prefs.getBoolean("block", true)
+                  set(value) { prefs.edit().putBoolean("block", value).apply() }
+
+              var darkMode: Boolean
+                  get() = prefs.getBoolean("dark", false)
+                  set(value) { prefs.edit().putBoolean("dark", value).apply() }
+
+              var appLock: Boolean
+                  get() = prefs.getBoolean("app_lock", true)
+                  set(value) { prefs.edit().putBoolean("app_lock", value).apply() }
+
+              /** Seconds in the background before GhostLeaf locks again. 0 means immediately. */
+              var lockTimeoutSec: Int
+                  get() = prefs.getInt("lock_timeout", 0)
+                  set(value) { prefs.edit().putInt("lock_timeout", value).apply() }
+
+              /** 0 = follow system, 1 = light, 2 = dark. Applies to web pages. */
+              var webTheme: Int
+                  get() = prefs.getInt("web_theme", 0)
+                  set(value) { prefs.edit().putInt("web_theme", value).apply() }
+
+              var adBlockRequested: Boolean
+                  get() = prefs.getBoolean("adblock_requested", false)
+                  set(value) { prefs.edit().putBoolean("adblock_requested", value).apply() }
+
+              fun searchUrl(query: String): String =
+                  ENGINE_URLS[searchEngine] + URLEncoder.encode(query, "UTF-8")
+
+              // ---------- Bookmarks ----------
+
+              fun bookmarks(): List<Entry> = readEntries("bookmarks")
+
+              fun isBookmarked(url: String): Boolean = bookmarks().any { it.url == url }
+
+              fun addBookmark(title: String, url: String) {
+                  val list = bookmarks().toMutableList()
+                  if (list.none { it.url == url }) {
+                      list.add(0, Entry(title, url))
+                      writeEntries("bookmarks", list)
+                  }
+              }
+
+              fun removeBookmark(url: String) {
+                  writeEntries("bookmarks", bookmarks().filter { it.url != url })
+              }
+
+              // ---------- History ----------
+
+              fun history(): List<Entry> = readEntries("history")
+
+              fun addHistory(title: String, url: String) {
+                  val list = history().toMutableList()
+                  if (list.firstOrNull()?.url == url) return
+                  list.add(0, Entry(title, url))
+                  writeEntries("history", list.take(MAX_HISTORY))
+              }
+
+              fun clearHistory() {
+                  writeEntries("history", emptyList())
+              }
+
+              // ---------- Saved logins ----------
+
+              fun logins(): List<SavedLogin> {
+                  val arr = JSONArray(prefs.getString("logins", "[]"))
+                  return (0 until arr.length()).map { i ->
+                      val o = arr.getJSONObject(i)
+                      SavedLogin(o.getString("g"), o.getString("o"), o.getString("u"), o.getString("p"))
+                  }
+              }
+
+              /** Returns logins whose host matches [domain], e.g. "example.com". */
+              fun loginsFor(domain: String): List<SavedLogin> =
+                  logins().filter { hostOf(it.origin) == domain }
+
+              /** Adds or replaces the login for the same origin and username. */
+              fun saveLogin(guid: String?, origin: String, username: String, password: String) {
+                  val list = logins().toMutableList()
+                  list.removeAll { it.origin == origin && it.username == username }
+                  list.add(SavedLogin(guid ?: UUID.randomUUID().toString(), origin, username, password))
+                  writeLogins(list)
+              }
+
+              fun deleteLogin(guid: String) {
+                  writeLogins(logins().filter { it.guid != guid })
+              }
+
+              fun clearLogins() {
+                  prefs.edit().remove("logins").apply()
+              }
+
+              private fun writeLogins(list: List<SavedLogin>) {
+                  val arr = JSONArray()
+                  list.forEach {
+                      arr.put(
+                          JSONObject()
+                              .put("g", it.guid)
+                              .put("o", it.origin)
+                              .put("u", it.username)
+                              .put("p", it.password)
+                      )
+                  }
+                  prefs.edit().putString("logins", arr.toString()).apply()
+              }
+
+              private fun hostOf(origin: String): String =
+                  origin.substringAfter("://").substringBefore("/").substringBefore(":")
+
+              // ---------- Protection statistics ----------
+
+              val statTrackers: Int get() = prefs.getInt("st_trk", 0)
+              val statAds: Int get() = prefs.getInt("st_ads", 0)
+              val statCookies: Int get() = prefs.getInt("st_cookie", 0)
+              val statSafe: Int get() = prefs.getInt("st_safe", 0)
+
+              /** Records one blocked resource from a GeckoView content-blocking event. */
+              fun recordBlock(antiTracking: Int, cookie: Int, safeBrowsing: Int) {
+                  val edit = prefs.edit()
+                  if (antiTracking != 0) edit.putInt("st_trk", statTrackers + 1)
+                  if ((antiTracking and ContentBlocking.AntiTracking.AD) != 0) edit.putInt("st_ads", statAds + 1)
+                  if (cookie != 0) edit.putInt("st_cookie", statCookies + 1)
+                  if (safeBrowsing != 0) edit.putInt("st_safe", statSafe + 1)
+                  edit.apply()
+              }
+
+              fun resetStats() {
+                  prefs.edit().putInt("st_trk", 0).putInt("st_ads", 0).putInt("st_cookie", 0).putInt("st_safe", 0).apply()
+              }
+
+              // ---------- Generic list helpers ----------
+
+              private fun readEntries(key: String): List<Entry> {
+                  val arr = JSONArray(prefs.getString(key, "[]"))
+                  return (0 until arr.length()).map { i ->
+                      val o = arr.getJSONObject(i)
+                      Entry(o.getString("t"), o.getString("u"))
+                  }
+              }
+
+              private fun writeEntries(key: String, list: List<Entry>) {
+                  val arr = JSONArray()
+                  list.forEach { arr.put(JSONObject().put("t", it.title).put("u", it.url)) }
+                  prefs.edit().putString(key, arr.toString()).apply()
+              }
+          }
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/java/com/ghostleaf/browser"
+          cat > "app/src/main/java/com/ghostleaf/browser/MainActivity.kt" << 'MINIBROWSER_EOF'
+          package com.ghostleaf.browser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.DownloadManager
+          import android.Manifest
+          import android.hardware.biometrics.BiometricManager
+          import android.hardware.biometrics.BiometricPrompt
+          import android.os.CancellationSignal
+          import android.os.SystemClock
+          import android.view.WindowManager
+          import android.view.inputmethod.InputMethodManager
+          import com.ghostleaf.shield.LookalikeDetector
+          import android.animation.ValueAnimator
+          import android.view.HapticFeedbackConstants
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.Configuration
+          import android.os.Build
+          import android.provider.Settings
+          import android.widget.Switch
+          import android.net.Uri
+          import android.content.res.ColorStateList
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.os.Environment
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.Toast
+          import org.mozilla.geckoview.Autocomplete
+          import org.mozilla.geckoview.ContentBlocking
+          import org.mozilla.geckoview.GeckoResult
+          import org.mozilla.geckoview.GeckoRuntime
+          import org.mozilla.geckoview.GeckoRuntimeSettings
+          import org.mozilla.geckoview.GeckoSession
+          import org.mozilla.geckoview.GeckoSessionSettings
+          import org.mozilla.geckoview.GeckoView
+          import org.mozilla.geckoview.WebResponse
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  private const val HOME = "https://duckduckgo.com/"
+                  private const val AD_BLOCKER_URL =
+                      "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+
+                  // GeckoRuntime is heavy and should exist once per process.
+                  private var runtime: GeckoRuntime? = null
+              }
+
+              private class Tab(val session: GeckoSession, val isPrivate: Boolean) {
+                  var title = "New tab"
+                  var url = ""
+                  var loading = false
+                  var canGoBack = false
+                  var canGoForward = false
+                  var desktop = false
+              }
+
+              private lateinit var store: BrowserStore
+              private lateinit var toolbar: View
+              private lateinit var bottomBar: View
+              private lateinit var geckoView: GeckoView
+              private lateinit var urlBar: EditText
+              private lateinit var progress: ProgressBar
+              private lateinit var backBtn: Button
+              private lateinit var forwardBtn: Button
+              private lateinit var reloadBtn: Button
+              private lateinit var tabsBtn: Button
+              private lateinit var menuBtn: Button
+              private lateinit var findBar: LinearLayout
+              private lateinit var findInput: EditText
+              private lateinit var securityIcon: ImageView
+              private lateinit var clearBtn: Button
+              private lateinit var homeScroll: ScrollView
+              private lateinit var homeContainer: LinearLayout
+              private lateinit var tabSwitcher: LinearLayout
+              private lateinit var tabSwitcherTitle: TextView
+              private lateinit var tabGrid: LinearLayout
+              private lateinit var dashboardScroll: ScrollView
+              private lateinit var dashboardContainer: LinearLayout
+              private lateinit var settingsScroll: ScrollView
+              private lateinit var settingsContainer: LinearLayout
+              private lateinit var lockOverlay: View
+              private lateinit var homeNavBtn: Button
+              private lateinit var bookmarksNavBtn: Button
+              private lateinit var searchNavBtn: Button
+              private val recentlyClosed = mutableListOf<Tab>()
+              private var backgroundedAt = 0L
+
+              private val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
+              private val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
+
+              private val tabs = mutableListOf<Tab>()
+              private lateinit var current: Tab
+
+              // Saved-password support: GeckoView asks us for logins and tells us what to save.
+              private val loginStorage = object : Autocomplete.StorageDelegate {
+                  override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>>? {
+                      val matches = store.loginsFor(domain).map { toEntry(it) }.toTypedArray()
+                      return GeckoResult.fromValue(matches)
+                  }
+
+                  override fun onLoginSave(login: Autocomplete.LoginEntry) {
+                      store.saveLogin(login.guid, login.origin, login.username, login.password)
+                  }
+              }
+
+              // ---------- Lifecycle ----------
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  store = BrowserStore(this)
+                  toolbar = findViewById(R.id.toolbar)
+                  bottomBar = findViewById(R.id.bottomBar)
+                  geckoView = findViewById(R.id.geckoView)
+                  urlBar = findViewById(R.id.urlBar)
+                  progress = findViewById(R.id.progress)
+                  backBtn = findViewById(R.id.backBtn)
+                  forwardBtn = findViewById(R.id.forwardBtn)
+                  reloadBtn = findViewById(R.id.reloadBtn)
+                  tabsBtn = findViewById(R.id.tabsBtn)
+                  menuBtn = findViewById(R.id.menuBtn)
+                  findBar = findViewById(R.id.findBar)
+                  findInput = findViewById(R.id.findInput)
+                  securityIcon = findViewById(R.id.securityIcon)
+                  clearBtn = findViewById(R.id.clearBtn)
+                  homeScroll = findViewById(R.id.homeScroll)
+                  homeContainer = findViewById(R.id.homeContainer)
+                  tabSwitcher = findViewById(R.id.tabSwitcher)
+                  tabSwitcherTitle = findViewById(R.id.tabSwitcherTitle)
+                  tabGrid = findViewById(R.id.tabGrid)
+                  dashboardScroll = findViewById(R.id.dashboardScroll)
+                  dashboardContainer = findViewById(R.id.dashboardContainer)
+                  settingsScroll = findViewById(R.id.settingsScroll)
+                  settingsContainer = findViewById(R.id.settingsContainer)
+                  lockOverlay = findViewById(R.id.lockOverlay)
+                  homeNavBtn = findViewById(R.id.homeNavBtn)
+                  bookmarksNavBtn = findViewById(R.id.bookmarksNavBtn)
+                  searchNavBtn = findViewById(R.id.searchNavBtn)
+                  // Keep screenshots and recent-app previews from showing browsing content
+                  window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                  applyResponsiveLayout()
+
+                  if (runtime == null) {
+                      runtime = GeckoRuntime.create(applicationContext)
+                  }
+                  val rt = runtime!!
+                  rt.setAutocompleteStorageDelegate(loginStorage)
+                  applyWebTheme()
+                  applyTrackerBlocking()
+                  installAdBlockerOnce()
+
+                  urlBar.setOnEditorActionListener { _, actionId, _ ->
+                      if (actionId == EditorInfo.IME_ACTION_GO) {
+                          navigate(urlBar.text.toString())
+                          true
+                      } else {
+                          false
+                      }
+                  }
+
+                  findViewById<Button>(R.id.findPrev).setOnClickListener { findInPage(backwards = true) }
+                  findViewById<Button>(R.id.findNext).setOnClickListener { findInPage(backwards = false) }
+                  findViewById<Button>(R.id.findClose).setOnClickListener { closeFindBar() }
+                  findInput.setOnEditorActionListener { _, actionId, _ ->
+                      if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                          findInPage(backwards = false)
+                          true
+                      } else {
+                          false
+                      }
+                  }
+
+                  backBtn.setOnClickListener {
+                      haptic(it)
+                      current.session.goBack()
+                  }
+                  forwardBtn.setOnClickListener {
+                      haptic(it)
+                      current.session.goForward()
+                  }
+                  reloadBtn.setOnClickListener {
+                      haptic(it)
+                      current.session.reload()
+                  }
+                  tabsBtn.setOnClickListener {
+                      haptic(it)
+                      showTabSwitcher()
+                  }
+                  findViewById<Button>(R.id.tabSwitcherDone).setOnClickListener { hideTabSwitcher() }
+                  findViewById<Button>(R.id.tabNewBtn).setOnClickListener {
+                      createTab(null, isPrivate = false, select = true)
+                      hideTabSwitcher()
+                  }
+                  findViewById<Button>(R.id.tabNewPrivateBtn).setOnClickListener {
+                      createTab(null, isPrivate = true, select = true)
+                      hideTabSwitcher()
+                  }
+                  findViewById<Button>(R.id.tabCloseAllBtn).setOnClickListener { confirmCloseAll() }
+                  menuBtn.setOnClickListener {
+                      haptic(it)
+                      showMenu()
+                  }
+                  homeNavBtn.setOnClickListener {
+                      haptic(it)
+                      goHome()
+                  }
+                  bookmarksNavBtn.setOnClickListener {
+                      haptic(it)
+                      showBookmarks()
+                  }
+                  searchNavBtn.setOnClickListener {
+                      haptic(it)
+                      focusAddressBar()
+                  }
+                  findViewById<Button>(R.id.unlockBtn).setOnClickListener { authenticate() }
+
+                  // Omnibox: clear button appears while typing
+                  urlBar.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                          clearBtn.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                      }
+                      override fun afterTextChanged(s: Editable?) {}
+                  })
+                  clearBtn.setOnClickListener {
+                      urlBar.setText("")
+                      urlBar.requestFocus()
+                  }
+
+                  createTab(intent?.dataString, isPrivate = false, select = true)
+                  if (store.appLock) lock()
+              }
+
+              override fun onStop() {
+                  backgroundedAt = SystemClock.elapsedRealtime()
+                  super.onStop()
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  val away = if (backgroundedAt == 0L) 0L else SystemClock.elapsedRealtime() - backgroundedAt
+                  if (store.appLock && backgroundedAt != 0L && away >= store.lockTimeoutSec * 1000L) lock()
+              }
+
+              override fun onBackPressed() {
+                  if (tabSwitcher.visibility == View.VISIBLE) {
+                      hideTabSwitcher()
+                      return
+                  }
+                  if (dashboardScroll.visibility == View.VISIBLE) {
+                      hideDashboard()
+                      return
+                  }
+                  if (settingsScroll.visibility == View.VISIBLE) {
+                      hideSettings()
+                      return
+                  }
+                  // Leave video fullscreen first, if active
+                  if (toolbar.visibility == View.GONE) {
+                      setFullscreen(false)
+                      return
+                  }
+                  if (findBar.visibility == View.VISIBLE) {
+                      closeFindBar()
+                      return
+                  }
+                  if (current.canGoBack) current.session.goBack() else super.onBackPressed()
+              }
+
+              override fun onDestroy() {
+                  tabs.forEach { it.session.close() }
+                  super.onDestroy()
+              }
+
+              // ---------- Tabs ----------
+
+              private fun createTab(url: String?, isPrivate: Boolean, select: Boolean, load: Boolean = true): Tab {
+                  val settings = GeckoSessionSettings.Builder().usePrivateMode(isPrivate).build()
+                  val session = GeckoSession(settings)
+                  val tab = Tab(session, isPrivate)
+
+                  setupDelegates(tab)
+                  session.open(runtime!!)
+                  tabs.add(tab)
+
+                  if (select || tabs.size == 1) switchTo(tab)
+                  if (load && !url.isNullOrBlank()) session.loadUri(toUrl(url))
+
+                  updateTabCount()
+                  return tab
+              }
+
+              private fun switchTo(tab: Tab) {
+                  current = tab
+                  geckoView.setSession(tab.session)
+                  urlBar.setText(tab.url)
+                  backBtn.isEnabled = tab.canGoBack
+                  forwardBtn.isEnabled = tab.canGoForward
+                  progress.visibility = if (tab.loading) View.VISIBLE else View.GONE
+                  updateSecurityIcon(tab.url)
+                  if (tab.url.isBlank()) showHomePanel() else showPage()
+              }
+
+              private fun closeTab(tab: Tab) {
+                  val index = tabs.indexOf(tab)
+                  if (tab.url.isNotBlank()) {
+                      recentlyClosed.add(0, tab)
+                      if (recentlyClosed.size > 10) recentlyClosed.removeAt(recentlyClosed.size - 1)
+                  }
+                  tabs.remove(tab)
+                  tab.session.close()
+
+                  if (tabs.isEmpty()) {
+                      createTab(null, isPrivate = false, select = true)
+                      return
+                  }
+                  if (tab === current) switchTo(tabs[index.coerceAtMost(tabs.size - 1)])
+                  updateTabCount()
+              }
+
+              private fun updateTabCount() {
+                  tabsBtn.text = tabs.size.toString()
+              }
+
+              private fun showTabs() {
+                  val labels = tabs.map { (if (it.isPrivate) "[Private] " else "") + it.title }
+                      .toTypedArray<CharSequence>()
+                  AlertDialog.Builder(this)
+                      .setTitle("Tabs (${tabs.size})")
+                      .setItems(labels) { _, which -> switchTo(tabs[which]) }
+                      .setPositiveButton("New tab") { _, _ -> createTab(null, isPrivate = false, select = true) }
+                      .setNeutralButton("New private tab") { _, _ -> createTab(null, isPrivate = true, select = true) }
+                      .show()
+              }
+
+              // ---------- Delegates ----------
+
+              private fun setupDelegates(tab: Tab) {
+                  val session = tab.session
+
+                  session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                      override fun onLocationChange(
+                          session: GeckoSession,
+                          url: String?,
+                          perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
+                          hasUserGesture: Boolean
+                      ) {
+                          tab.url = url ?: ""
+                          if (tab === current) {
+                              urlBar.setText(tab.url)
+                              updateSecurityIcon(tab.url)
+                              if (tab.url.isNotBlank()) showPage()
+                          }
+                      }
+
+                      override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                          tab.canGoBack = canGoBack
+                          if (tab === current) backBtn.isEnabled = canGoBack
+                      }
+
+                      override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
+                          tab.canGoForward = canGoForward
+                          if (tab === current) forwardBtn.isEnabled = canGoForward
+                      }
+
+                      // Pages that open links in a new window (target=_blank) get a new tab
+                      override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                          val newTab = createTab(uri, tab.isPrivate, select = true, load = false)
+                          return GeckoResult.fromValue(newTab.session)
+                      }
+                  }
+
+                  session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                      override fun onPageStart(session: GeckoSession, url: String) {
+                          tab.loading = true
+                          if (tab === current) progress.visibility = View.VISIBLE
+                      }
+
+                      override fun onPageStop(session: GeckoSession, success: Boolean) {
+                          tab.loading = false
+                          if (tab === current) progress.visibility = View.GONE
+                          if (success && !tab.isPrivate && tab.url.isNotBlank()) {
+                              store.addHistory(tab.title, tab.url)
+                          }
+                      }
+                  }
+
+                  session.contentDelegate = object : GeckoSession.ContentDelegate {
+                      override fun onTitleChange(session: GeckoSession, title: String?) {
+                          tab.title = title ?: tab.url
+                      }
+
+                      override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                          if (tab === current) setFullscreen(fullScreen)
+                      }
+
+                      // Files the page wants to download (APKs, PDFs, zips, etc.)
+                      override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                          startDownload(response)
+                      }
+                  }
+
+                  session.promptDelegate = makePromptDelegate()
+
+                  session.contentBlockingDelegate = object : ContentBlocking.Delegate {
+                      override fun onContentBlocked(session: GeckoSession, event: ContentBlocking.BlockEvent) {
+                          if (event.isBlocking) {
+                              store.recordBlock(
+                                  event.antiTrackingCategory,
+                                  event.cookieBehaviorCategory,
+                                  event.safeBrowsingCategory
+                              )
+                          }
+                      }
+                  }
+              }
+
+              /**
+               * Shows <select> dropdowns as Android dialogs (radio buttons, checkboxes or a plain menu),
+               * and asks before saving a password.
+               */
+              private fun makePromptDelegate() = object : GeckoSession.PromptDelegate {
+                  override fun onChoicePrompt(
+                      session: GeckoSession,
+                      prompt: GeckoSession.PromptDelegate.ChoicePrompt
+                  ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                      val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                      val choices = prompt.choices
+                      val labels = choices.map { it.label ?: "" }.toTypedArray<CharSequence>()
+
+                      val builder = AlertDialog.Builder(this@MainActivity).setTitle(prompt.title)
+
+                      when (prompt.type) {
+                          GeckoSession.PromptDelegate.ChoicePrompt.Type.MULTIPLE -> {
+                              val checked = BooleanArray(choices.size) { choices[it].selected }
+                              builder.setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                                  checked[which] = isChecked
+                              }
+                              builder.setPositiveButton("OK") { _, _ ->
+                                  val chosen = choices.filterIndexed { i, _ -> checked[i] }.toTypedArray()
+                                  result.complete(prompt.confirm(chosen))
+                              }
+                              builder.setNegativeButton("Cancel") { _, _ ->
+                                  result.complete(prompt.dismiss())
+                              }
+                          }
+                          GeckoSession.PromptDelegate.ChoicePrompt.Type.MENU -> {
+                              builder.setItems(labels) { _, which ->
+                                  result.complete(prompt.confirm(choices[which]))
+                              }
+                          }
+                          else -> {
+                              val selectedIndex = choices.indexOfFirst { it.selected }.coerceAtLeast(0)
+                              builder.setSingleChoiceItems(labels, selectedIndex) { dialog, which ->
+                                  result.complete(prompt.confirm(choices[which]))
+                                  dialog.dismiss()
+                              }
+                          }
+                      }
+
+                      builder.setOnCancelListener { result.complete(prompt.dismiss()) }
+                      builder.show()
+                      return result
+                  }
+
+                  override fun onLoginSave(
+                      session: GeckoSession,
+                      request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>
+                  ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                      val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                      // Private tabs never save passwords
+                      if (tabs.any { it.session === session && it.isPrivate }) {
+                          result.complete(request.dismiss())
+                          return result
+                      }
+                      val option = request.options.firstOrNull()
+                      if (option == null) {
+                          result.complete(request.dismiss())
+                          return result
+                      }
+
+                      AlertDialog.Builder(this@MainActivity)
+                          .setTitle("Save password?")
+                          .setMessage("${option.value.username} on ${option.value.origin}")
+                          .setPositiveButton("Save") { _, _ -> result.complete(request.confirm(option)) }
+                          .setNegativeButton("Not now") { _, _ -> result.complete(request.dismiss()) }
+                          .setOnCancelListener { result.complete(request.dismiss()) }
+                          .show()
+                      return result
+                  }
+              }
+
+              // ---------- Menu ----------
+
+              private fun showMenu() {
+                  val tab = current
+                  val items: List<Pair<String, () -> Unit>> = listOf(
+                      "New tab" to { createTab(null, isPrivate = false, select = true) },
+                      "New private tab" to { createTab(null, isPrivate = true, select = true) },
+                      "Find in page" to { openFindBar() },
+                      "Bookmarks" to { showBookmarks() },
+                      (if (store.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark") to { toggleBookmark() },
+                      "History" to { showHistory() },
+                      "Saved passwords" to { showSavedPasswords() },
+                      "Security dashboard" to { showDashboard() },
+                      "Settings" to { showSettings() },
+                      "Reopen closed tab" to { reopenClosedTab() },
+                      "Back" to { if (current.canGoBack) current.session.goBack() },
+                      "Forward" to { if (current.canGoForward) current.session.goForward() },
+                      "Share page" to { sharePage() },
+                      (if (tab.desktop) "Use mobile site" else "Use desktop site") to { toggleDesktop() },
+                      (if (isWebDark()) "Dark web pages: on" else "Dark web pages: off") to { toggleDarkMode() },
+                      (if (store.blockTrackers) "Tracker blocking: on" else "Tracker blocking: off") to { toggleTrackers() },
+                      "Install ad blocker" to { installAdBlocker() },
+                      "Search engine: ${BrowserStore.ENGINE_NAMES[store.searchEngine]}" to { showSearchEngines() },
+                      "Close tab" to { closeTab(current) }
+                  )
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Menu")
+                      .setItems(items.map { it.first }.toTypedArray<CharSequence>()) { _, which ->
+                          items[which].second()
+                      }
+                      .show()
+              }
+
+              private fun showBookmarks() {
+                  val list = store.bookmarks()
+                  if (list.isEmpty()) {
+                      toast("No bookmarks yet")
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Bookmarks")
+                      .setItems(list.map { it.title.ifBlank { it.url } }.toTypedArray<CharSequence>()) { _, which ->
+                          navigate(list[which].url)
+                      }
+                      .show()
+              }
+
+              private fun toggleBookmark() {
+                  val tab = current
+                  if (tab.url.isBlank()) return
+                  if (store.isBookmarked(tab.url)) {
+                      store.removeBookmark(tab.url)
+                      toast("Bookmark removed")
+                  } else {
+                      store.addBookmark(tab.title, tab.url)
+                      toast("Bookmark added")
+                  }
+              }
+
+              private fun showHistory() {
+                  val list = store.history()
+                  if (list.isEmpty()) {
+                      toast("No history yet")
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("History")
+                      .setItems(list.map { it.title.ifBlank { it.url } }.toTypedArray<CharSequence>()) { _, which ->
+                          navigate(list[which].url)
+                      }
+                      .setNeutralButton("Clear") { _, _ ->
+                          store.clearHistory()
+                          toast("History cleared")
+                      }
+                      .show()
+              }
+
+              private fun showSavedPasswords() {
+                  val list = store.logins()
+                  if (list.isEmpty()) {
+                      toast("No saved passwords")
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Saved passwords")
+                      .setItems(list.map { "${it.username} on ${it.origin}" }.toTypedArray<CharSequence>()) { _, which ->
+                          AlertDialog.Builder(this)
+                              .setMessage("Delete this saved password?")
+                              .setPositiveButton("Delete") { _, _ ->
+                                  store.deleteLogin(list[which].guid)
+                                  toast("Deleted")
+                              }
+                              .setNegativeButton("Cancel", null)
+                              .show()
+                      }
+                      .show()
+              }
+
+              private fun sharePage() {
+                  val url = current.url
+                  if (url.isBlank()) return
+                  val intent = Intent(Intent.ACTION_SEND).apply {
+                      type = "text/plain"
+                      putExtra(Intent.EXTRA_TEXT, url)
+                  }
+                  startActivity(Intent.createChooser(intent, "Share page"))
+              }
+
+              private fun toggleDesktop() {
+                  val tab = current
+                  tab.desktop = !tab.desktop
+                  tab.session.settings.userAgentMode = if (tab.desktop) {
+                      GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                  } else {
+                      GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+                  }
+                  tab.session.reload()
+              }
+
+              private fun toggleDarkMode() {
+                  store.webTheme = if (isWebDark()) 1 else 2
+                  applyWebTheme()
+                  current.session.reload()
+                  toast(if (isWebDark()) "Dark web pages on" else "Dark web pages off")
+              }
+
+              /** Sets the engine colour scheme for web pages from the saved choice. */
+              private fun applyWebTheme() {
+                  val dark = isWebDark()
+                  runtime?.settings?.setPreferredColorScheme(
+                      if (dark) GeckoRuntimeSettings.COLOR_SCHEME_DARK else GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+                  )
+              }
+
+              private fun isWebDark(): Boolean = when (store.webTheme) {
+                  1 -> false
+                  2 -> true
+                  else -> isSystemNight()
+              }
+
+              private fun isSystemNight(): Boolean =
+                  (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+              override fun onConfigurationChanged(newConfig: Configuration) {
+                  super.onConfigurationChanged(newConfig)
+                  applyWebTheme()
+                  applyResponsiveLayout()
+              }
+
+              private fun toggleTrackers() {
+                  store.blockTrackers = !store.blockTrackers
+                  applyTrackerBlocking()
+                  toast(if (store.blockTrackers) "Tracker blocking on" else "Tracker blocking off")
+              }
+
+              private fun applyTrackerBlocking() {
+                  val level = if (store.blockTrackers) {
+                      ContentBlocking.EtpLevel.DEFAULT
+                  } else {
+                      ContentBlocking.EtpLevel.NONE
+                  }
+                  runtime?.settings?.contentBlocking?.setEnhancedTrackingProtectionLevel(level)
+              }
+
+              /** Installs uBlock Origin once; it stays installed across restarts. */
+              private fun installAdBlockerOnce() {
+                  if (!store.adBlockRequested) installAdBlocker()
+              }
+
+              private fun installAdBlocker() {
+                  store.adBlockRequested = true
+                  runtime?.webExtensionController?.install(AD_BLOCKER_URL, null)
+                  toast("Installing ad blocker (uBlock Origin)...")
+              }
+
+              private fun showSearchEngines() {
+                  AlertDialog.Builder(this)
+                      .setTitle("Search engine")
+                      .setSingleChoiceItems(BrowserStore.ENGINE_NAMES, store.searchEngine) { dialog, which ->
+                          store.searchEngine = which
+                          dialog.dismiss()
+                      }
+                      .show()
+              }
+
+              // ---------- Find in page ----------
+
+              private fun openFindBar() {
+                  fadeIn(findBar)
+                  findInput.requestFocus()
+              }
+
+              private fun closeFindBar() {
+                  findBar.visibility = View.GONE
+                  current.session.finder.clear()
+              }
+
+              private fun findInPage(backwards: Boolean) {
+                  val text = findInput.text.toString()
+                  if (text.isBlank()) return
+                  val flags = if (backwards) GeckoSession.FINDER_FIND_BACKWARDS else 0
+                  current.session.finder.find(text, flags)
+              }
+
+              // ---------- Downloads ----------
+
+              private fun startDownload(response: WebResponse) {
+                  // The filename is taken from the URL; the Content-Disposition header is not exposed here.
+                  val name = Uri.parse(response.uri).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download"
+
+                  val request = DownloadManager.Request(Uri.parse(response.uri))
+                      .setTitle(name)
+                      .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                      .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+
+                  getSystemService(DownloadManager::class.java)?.enqueue(request)
+                  toast("Downloading $name")
+              }
+
+              // ---------- Home panel ----------
+
+              private val shortcutDefaults = listOf(
+                  "DuckDuckGo" to "https://duckduckgo.com/",
+                  "Wikipedia" to "https://www.wikipedia.org/",
+                  "YouTube" to "https://m.youtube.com/",
+                  "GitHub" to "https://github.com/"
+              )
+
+              private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+              private fun showHomePanel() {
+                  renderHome()
+                  homeScroll.visibility = View.VISIBLE
+                  geckoView.visibility = View.INVISIBLE
+              }
+
+              private fun showPage() {
+                  homeScroll.visibility = View.GONE
+                  geckoView.visibility = View.VISIBLE
+              }
+
+              private fun renderHome() {
+                  homeContainer.removeAllViews()
+
+                  addText("GhostLeaf", 30f, R.color.leaf_on_surface, bold = true, topMarginDp = 8)
+                  addText("Your private web", 14f, R.color.leaf_muted, topMarginDp = 2)
+
+                  addSection("Shortcuts")
+                  val bookmarks = store.bookmarks().map { (it.title.ifBlank { it.url }) to it.url }
+                  val shortcuts = (bookmarks + shortcutDefaults).distinctBy { it.second }.take(8)
+                  shortcuts.chunked(4).forEach { addShortcutRow(it) }
+
+                  addSection("Recent")
+                  val recent = store.history().distinctBy { it.url }.take(5)
+                  if (recent.isEmpty()) {
+                      addText("Sites you visit will appear here.", 14f, R.color.leaf_muted, topMarginDp = 4)
+                  } else {
+                      recent.forEach { addRecentRow(it.title.ifBlank { it.url }, it.url) }
+                  }
+
+                  addSection("Privacy")
+                  addCard { card ->
+                      card.setOnClickListener { showDashboard() }
+                      addStatusRow(card, "Tracker blocking", if (store.blockTrackers) "On" else "Off", store.blockTrackers)
+                      addStatusRow(card, "Ad blocker", if (store.adBlockRequested) "Installed" else "Not installed", store.adBlockRequested)
+                      val privateCount = tabs.count { it.isPrivate }
+                      addStatusRow(card, "Private tabs open", privateCount.toString(), privateCount > 0)
+                  }
+              }
+
+              private fun addText(
+                  text: String,
+                  sizeSp: Float,
+                  colorRes: Int,
+                  bold: Boolean = false,
+                  topMarginDp: Int = 0
+              ): TextView {
+                  val tv = TextView(this).apply {
+                      this.text = text
+                      textSize = sizeSp
+                      setTextColor(getColor(colorRes))
+                      if (bold) setTypeface(null, Typeface.BOLD)
+                  }
+                  homeContainer.addView(
+                      tv,
+                      LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(topMarginDp) }
+                  )
+                  return tv
+              }
+
+              private fun addSection(title: String) {
+                  addText(title.uppercase(), 12f, R.color.leaf_muted, bold = true, topMarginDp = 24).also {
+                      if (Build.VERSION.SDK_INT >= 28) it.isAccessibilityHeading = true
+                  }
+              }
+
+              private fun addShortcutRow(items: List<Pair<String, String>>) {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                  }
+                  items.forEach { (label, url) -> row.addView(shortcutTile(label, url)) }
+                  homeContainer.addView(
+                      row,
+                      LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(12) }
+                  )
+              }
+
+              private fun shortcutTile(label: String, url: String): View {
+                  val tile = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                      rippleBackground(this)
+                      setOnClickListener { navigate(url) }
+                  }
+                  val badge = TextView(this).apply {
+                      text = label.take(1).uppercase()
+                      textSize = 20f
+                      gravity = Gravity.CENTER
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(R.color.leaf_primary))
+                      background = getDrawable(R.drawable.bg_tile)
+                  }
+                  tile.addView(badge, LinearLayout.LayoutParams(dp(56), dp(56)))
+                  val name = TextView(this).apply {
+                      text = label
+                      textSize = 12f
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                      gravity = Gravity.CENTER
+                      setTextColor(getColor(R.color.leaf_on_surface))
+                  }
+                  tile.addView(
+                      name,
+                      LinearLayout.LayoutParams(dp(72), wrapContent).apply { topMargin = dp(6) }
+                  )
+                  tile.layoutParams = LinearLayout.LayoutParams(0, wrapContent, 1f)
+                  tile.contentDescription = "Open $label"
+                  return tile
+              }
+
+              private fun addRecentRow(title: String, url: String) {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(4), dp(10), dp(4), dp(10))
+                      rippleBackground(this)
+                      setOnClickListener { navigate(url) }
+                  }
+                  row.addView(TextView(this).apply {
+                      text = title
+                      textSize = 15f
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                      setTextColor(getColor(R.color.leaf_on_surface))
+                  })
+                  row.addView(TextView(this).apply {
+                      text = url
+                      textSize = 12f
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                      setTextColor(getColor(R.color.leaf_muted))
+                  })
+                  homeContainer.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+              }
+
+              private fun addCard(build: (LinearLayout) -> Unit) {
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = getDrawable(R.drawable.bg_card)
+                      setPadding(dp(16), dp(4), dp(16), dp(4))
+                  }
+                  build(card)
+                  homeContainer.addView(
+                      card,
+                      LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(12) }
+                  )
+              }
+
+              private fun addStatusRow(card: LinearLayout, label: String, value: String, positive: Boolean) {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(12), 0, dp(12))
+                  }
+                  row.addView(
+                      TextView(this).apply {
+                          text = label
+                          textSize = 15f
+                          setTextColor(getColor(R.color.leaf_on_surface))
+                      },
+                      LinearLayout.LayoutParams(0, wrapContent, 1f)
+                  )
+                  row.addView(TextView(this).apply {
+                      text = value
+                      textSize = 14f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(if (positive) R.color.leaf_primary else R.color.leaf_muted))
+                  })
+                  card.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+              }
+
+              private fun rippleBackground(view: View) {
+                  val tv = TypedValue()
+                  theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
+                  view.setBackgroundResource(tv.resourceId)
+              }
+
+              // ---------- Tab switcher ----------
+
+              private fun showTabSwitcher() {
+                  renderTabSwitcher()
+                  homeScroll.visibility = View.GONE
+                  geckoView.visibility = View.INVISIBLE
+                  fadeIn(tabSwitcher)
+              }
+
+              private fun hideTabSwitcher() {
+                  tabSwitcher.visibility = View.GONE
+                  if (current.url.isBlank()) showHomePanel() else showPage()
+              }
+
+              private fun renderTabSwitcher() {
+                  tabGrid.removeAllViews()
+                  tabSwitcherTitle.text = "Tabs (${tabs.size})"
+
+                  val normal = tabs.filter { !it.isPrivate }
+                  val priv = tabs.filter { it.isPrivate }
+                  if (normal.isNotEmpty()) addTabSection("Normal", normal, isPrivate = false)
+                  if (priv.isNotEmpty()) addTabSection("Private · not saved", priv, isPrivate = true)
+              }
+
+              private fun addTabSection(title: String, list: List<Tab>, isPrivate: Boolean) {
+                  val heading = TextView(this).apply {
+                      text = title.uppercase()
+                      textSize = 12f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(if (isPrivate) R.color.leaf_private else R.color.leaf_muted))
+                      setPadding(dp(8), dp(16), 0, dp(8))
+                  }
+                  tabGrid.addView(heading, LinearLayout.LayoutParams(matchParent, wrapContent))
+
+                  list.chunked(2).forEach { pair ->
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      pair.forEach { row.addView(tabCard(it)) }
+                      if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+                      tabGrid.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+                  }
+              }
+
+              private fun tabCard(tab: Tab): View {
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = getDrawable(if (tab.isPrivate) R.drawable.bg_tab_card_private else R.drawable.bg_tab_card)
+                      setPadding(dp(10), dp(10), dp(10), dp(12))
+                      setOnClickListener {
+                          switchTo(tab)
+                          hideTabSwitcher()
+                      }
+                  }
+
+                  // Letter tile as a stand-in for a page preview
+                  val preview = TextView(this).apply {
+                      text = tab.title.ifBlank { "?" }.take(1).uppercase()
+                      textSize = 26f
+                      gravity = Gravity.CENTER
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(if (tab.isPrivate) R.color.leaf_private else R.color.leaf_primary))
+                      background = getDrawable(R.drawable.bg_tile)
+                  }
+                  card.addView(preview, LinearLayout.LayoutParams(matchParent, dp(96)))
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  labels.addView(TextView(this).apply {
+                      text = tab.title.ifBlank { "New tab" }
+                      textSize = 14f
+                      maxLines = 2
+                      ellipsize = TextUtils.TruncateAt.END
+                      setTextColor(getColor(R.color.leaf_on_surface))
+                  })
+                  labels.addView(TextView(this).apply {
+                      text = if (tab.url.isBlank()) "Start page" else tab.url
+                      textSize = 11f
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                      setTextColor(getColor(R.color.leaf_muted))
+                  })
+                  header.addView(labels, LinearLayout.LayoutParams(0, wrapContent, 1f))
+                  header.addView(
+                      TextView(this).apply {
+                          text = "✕"
+                          textSize = 16f
+                          gravity = Gravity.CENTER
+                          setTextColor(getColor(R.color.leaf_muted))
+                          rippleBackground(this)
+                          setOnClickListener {
+                              closeTab(tab)
+                              renderTabSwitcher()
+                          }
+                      },
+                      LinearLayout.LayoutParams(dp(36), dp(36))
+                  )
+                  card.addView(header, LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(8) })
+
+                  val tag = when {
+                      tab.isPrivate -> "PRIVATE"
+                      tab === current -> "CURRENT"
+                      else -> ""
+                  }
+                  if (tag.isNotEmpty()) {
+                      card.addView(
+                          TextView(this).apply {
+                              text = tag
+                              textSize = 10f
+                              setTypeface(null, Typeface.BOLD)
+                              setTextColor(getColor(if (tab.isPrivate) R.color.leaf_private else R.color.leaf_primary))
+                          },
+                          LinearLayout.LayoutParams(wrapContent, wrapContent).apply { topMargin = dp(6) }
+                      )
+                  }
+
+                  card.layoutParams = LinearLayout.LayoutParams(0, wrapContent, 1f).apply {
+                      setMargins(dp(6), dp(6), dp(6), dp(6))
+                  }
+                  card.contentDescription = "${tab.title.ifBlank { "New tab" }}, " +
+                      if (tab.isPrivate) "private tab" else "tab"
+                  return card
+              }
+
+              private fun confirmCloseAll() {
+                  AlertDialog.Builder(this)
+                      .setMessage("Close all ${tabs.size} tabs? Private tabs are closed too.")
+                      .setPositiveButton("Close all") { _, _ -> closeAllTabs() }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun closeAllTabs() {
+                  tabs.forEach { it.session.close() }
+                  tabs.clear()
+                  createTab(null, isPrivate = false, select = true)
+                  renderTabSwitcher()
+              }
+
+              // ---------- LeafShield dashboard ----------
+
+              private fun showDashboard() {
+                  renderDashboard()
+                  tabSwitcher.visibility = View.GONE
+                  homeScroll.visibility = View.GONE
+                  geckoView.visibility = View.INVISIBLE
+                  fadeIn(dashboardScroll)
+              }
+
+              private fun hideDashboard() {
+                  dashboardScroll.visibility = View.GONE
+                  if (current.url.isBlank()) showHomePanel() else showPage()
+              }
+
+              private fun renderDashboard() {
+                  dashboardContainer.removeAllViews()
+
+                  // Header
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  header.addView(
+                      TextView(this).apply {
+                          text = "Security"
+                          textSize = 24f
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_on_surface))
+                      },
+                      LinearLayout.LayoutParams(0, wrapContent, 1f)
+                  )
+                  header.addView(
+                      Button(this).apply {
+                          text = "Done"
+                          setAllCaps(false)
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_primary))
+                          minWidth = 0
+                          minHeight = 0
+                          rippleBackground(this)
+                          setOnClickListener { hideDashboard() }
+                      },
+                      LinearLayout.LayoutParams(wrapContent, dp(48))
+                  )
+                  dashboardContainer.addView(header, LinearLayout.LayoutParams(matchParent, wrapContent))
+
+                  // Protection status
+                  val on = store.blockTrackers
+                  addDashCard { card ->
+                      addDashText(card, if (on) "Protection is on" else "Protection is off", 20f,
+                          if (on) R.color.leaf_primary else R.color.leaf_muted, bold = true)
+                      addDashText(card, "Tracker blocking: ${if (on) "Default" else "Off"}", 14f,
+                          R.color.leaf_on_surface, topDp = 8)
+                      addDashText(card, "Ad blocker: ${if (store.adBlockRequested) "Installed" else "Not installed"}", 14f,
+                          R.color.leaf_on_surface, topDp = 4)
+                      addDashText(card, "Private tabs are not saved to history or bookmarks.", 12f,
+                          R.color.leaf_muted, topDp = 8)
+                  }
+
+                  // Statistics
+                  addDashSection("Blocked since last reset")
+                  addStatRow(Pair("Trackers", store.statTrackers), Pair("Ads", store.statAds))
+                  addStatRow(Pair("Cookies", store.statCookies), Pair("Unsafe sites", store.statSafe))
+                  dashboardContainer.addView(
+                      Button(this).apply {
+                          text = "Reset statistics"
+                          setAllCaps(false)
+                          setTextColor(getColor(R.color.leaf_muted))
+                          background = getDrawable(R.drawable.bg_tab_card)
+                          minHeight = 0
+                          setOnClickListener {
+                              store.resetStats()
+                              renderDashboard()
+                          }
+                      },
+                      LinearLayout.LayoutParams(matchParent, dp(48)).apply { topMargin = dp(12) }
+                  )
+
+                  // Engine
+                  addDashSection("Engine")
+                  addDashCard { card ->
+                      addInfoRow(card, "Engine", "GeckoView 162")
+                      addInfoRow(card, "Runtime", if (runtime != null) "Running" else "Not started")
+                      addInfoRow(card, "Ad blocker extension", if (store.adBlockRequested) "Requested" else "Not requested")
+                  }
+              }
+
+              private fun addDashSection(title: String) {
+                  dashboardContainer.addView(
+                      TextView(this).apply {
+                          text = title.uppercase()
+                          textSize = 12f
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_muted))
+                          setPadding(dp(4), dp(24), 0, dp(4))
+                      },
+                      LinearLayout.LayoutParams(matchParent, wrapContent)
+                  )
+              }
+
+              private fun addDashCard(build: (LinearLayout) -> Unit) {
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = getDrawable(R.drawable.bg_card)
+                      setPadding(dp(16), dp(12), dp(16), dp(12))
+                  }
+                  build(card)
+                  dashboardContainer.addView(
+                      card,
+                      LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(12) }
+                  )
+              }
+
+              private fun addDashText(
+                  card: LinearLayout,
+                  text: String,
+                  sizeSp: Float,
+                  colorRes: Int,
+                  bold: Boolean = false,
+                  topDp: Int = 0
+              ) {
+                  val tv = TextView(this).apply {
+                      this.text = text
+                      textSize = sizeSp
+                      setTextColor(getColor(colorRes))
+                      if (bold) setTypeface(null, Typeface.BOLD)
+                  }
+                  card.addView(tv, LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(topDp) })
+              }
+
+              private fun addInfoRow(card: LinearLayout, label: String, value: String): TextView {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(10), 0, dp(10))
+                  }
+                  row.addView(
+                      TextView(this).apply {
+                          text = label
+                          textSize = 15f
+                          setTextColor(getColor(R.color.leaf_on_surface))
+                      },
+                      LinearLayout.LayoutParams(0, wrapContent, 1f)
+                  )
+                  val valueView = TextView(this).apply {
+                      text = value
+                      textSize = 14f
+                      setTextColor(getColor(R.color.leaf_muted))
+                  }
+                  row.addView(valueView)
+                  card.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+                  return valueView
+              }
+
+              private fun addStatRow(left: Pair<String, Int>, right: Pair<String, Int>) {
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row.addView(statTile(left.first, left.second))
+                  row.addView(statTile(right.first, right.second))
+                  dashboardContainer.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+              }
+
+              private fun statTile(label: String, value: Int): View {
+                  val tile = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = getDrawable(R.drawable.bg_card)
+                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                  }
+                  tile.addView(TextView(this).apply {
+                      text = value.toString()
+                      textSize = 26f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(R.color.leaf_primary))
+                  })
+                  tile.addView(TextView(this).apply {
+                      text = label
+                      textSize = 12f
+                      setTextColor(getColor(R.color.leaf_muted))
+                  })
+                  tile.layoutParams = LinearLayout.LayoutParams(0, wrapContent, 1f).apply {
+                      setMargins(dp(4), dp(6), dp(4), dp(6))
+                  }
+                  return tile
+              }
+
+              // ---------- Settings ----------
+
+              private fun showSettings() {
+                  renderSettings()
+                  tabSwitcher.visibility = View.GONE
+                  dashboardScroll.visibility = View.GONE
+                  homeScroll.visibility = View.GONE
+                  geckoView.visibility = View.INVISIBLE
+                  fadeIn(settingsScroll)
+              }
+
+              private fun hideSettings() {
+                  settingsScroll.visibility = View.GONE
+                  if (current.url.isBlank()) showHomePanel() else showPage()
+              }
+
+              private fun renderSettings() {
+                  settingsContainer.removeAllViews()
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  header.addView(
+                      TextView(this).apply {
+                          text = "Settings"
+                          textSize = 24f
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_on_surface))
+                      },
+                      LinearLayout.LayoutParams(0, wrapContent, 1f)
+                  )
+                  header.addView(
+                      Button(this).apply {
+                          text = "Done"
+                          setAllCaps(false)
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_primary))
+                          minWidth = 0
+                          minHeight = 0
+                          rippleBackground(this)
+                          setOnClickListener { hideSettings() }
+                      },
+                      LinearLayout.LayoutParams(wrapContent, dp(48))
+                  )
+                  settingsContainer.addView(header, LinearLayout.LayoutParams(matchParent, wrapContent))
+
+                  // Appearance
+                  settingsSection("Appearance")
+                  settingsCard { card ->
+                      val label = when (store.webTheme) {
+                          1 -> "Light"
+                          2 -> "Dark"
+                          else -> "System"
+                      }
+                      settingsRow(card, "Web page theme", "Tap to change: System, Light, Dark", valueLabel(label)) {
+                          store.webTheme = (store.webTheme + 1) % 3
+                          applyWebTheme()
+                          if (current.url.isNotBlank()) current.session.reload()
+                          renderSettings()
+                      }
+                      settingsRow(card, "App theme", "Follows your Android system setting",
+                          valueLabel(if (isSystemNight()) "Dark" else "Light"), null)
+                  }
+
+                  // Security
+                  settingsSection("Security")
+                  settingsCard { card ->
+                      settingsRow(card, "Tracker blocking", "Blocks cross-site trackers",
+                          settingsSwitch(store.blockTrackers) {
+                              store.blockTrackers = it
+                              applyTrackerBlocking()
+                          }, null)
+                      settingsRow(card, "Ad blocker",
+                          if (store.adBlockRequested) "Requested. Tap to reinstall if it's missing." else "Not requested. Tap to install.",
+                          null) { installAdBlocker() }
+                      settingsRow(card, "App lock", "Unlock GhostLeaf with biometrics or your screen lock",
+                          settingsSwitch(store.appLock) { store.appLock = it }, null)
+                      settingsRow(card, "Lock after", "How long GhostLeaf can stay in the background",
+                          valueLabel(lockLabel()), null) {
+                          store.lockTimeoutSec = nextLockTimeout(store.lockTimeoutSec)
+                          renderSettings()
+                      }
+                      settingsRow(card, "Saved passwords", "${store.logins().size} saved", null) { showSavedPasswords() }
+                  }
+
+                  // Your data
+                  settingsSection("Your data")
+                  settingsCard { card ->
+                      settingsRow(card, "Clear browsing history", "${store.history().size} entries", null) {
+                          confirmThen("Clear all browsing history?", "Clear") {
+                              store.clearHistory()
+                              renderSettings()
+                          }
+                      }
+                      settingsRow(card, "Clear saved passwords", "Removes every saved login", null) {
+                          confirmThen("Delete all saved passwords?", "Delete") {
+                              store.clearLogins()
+                              renderSettings()
+                          }
+                      }
+                      settingsRow(card, "Reset protection statistics", "Clears the blocked counts", null) {
+                          store.resetStats()
+                          renderSettings()
+                      }
+                  }
+
+                  // Private browsing
+                  settingsSection("Private browsing")
+                  settingsCard { card ->
+                      settingsRow(card, "Private tabs", "Not saved to history, bookmarks or saved passwords", null, null)
+                  }
+
+                  // Permissions
+                  settingsSection("Permissions")
+                  settingsCard { card ->
+                      val notifications = if (Build.VERSION.SDK_INT >= 33) {
+                          if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                              "Allowed"
+                          } else {
+                              "Not allowed"
+                          }
+                      } else {
+                          "Allowed by default"
+                      }
+                      settingsRow(card, "Notifications", "Download progress: $notifications", null) { openAppSettings() }
+
+                      val storage = if (Build.VERSION.SDK_INT <= 28) {
+                          if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                              "Allowed"
+                          } else {
+                              "Not allowed"
+                          }
+                      } else {
+                          "Not needed on this Android version"
+                      }
+                      settingsRow(card, "Storage", "Saves downloads: $storage", null) { openAppSettings() }
+                      settingsRow(card, "Camera, microphone and location", "Managed in Android app settings", null) {
+                          openAppSettings()
+                      }
+                  }
+              }
+
+              private fun settingsSection(title: String) {
+                  settingsContainer.addView(
+                      TextView(this).apply {
+                          text = title.uppercase()
+                          textSize = 12f
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(getColor(R.color.leaf_muted))
+                          setPadding(dp(4), dp(24), 0, dp(4))
+                      },
+                      LinearLayout.LayoutParams(matchParent, wrapContent)
+                  )
+              }
+
+              private fun settingsCard(build: (LinearLayout) -> Unit) {
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = getDrawable(R.drawable.bg_card)
+                      setPadding(dp(16), dp(4), dp(16), dp(4))
+                  }
+                  build(card)
+                  settingsContainer.addView(
+                      card,
+                      LinearLayout.LayoutParams(matchParent, wrapContent).apply { topMargin = dp(12) }
+                  )
+              }
+
+              private fun settingsRow(
+                  card: LinearLayout,
+                  title: String,
+                  subtitle: String?,
+                  trailing: View?,
+                  onClick: (() -> Unit)?
+              ) {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(12), 0, dp(12))
+                  }
+                  onClick?.let { action ->
+                      rippleBackground(row)
+                      row.setOnClickListener { action() }
+                  }
+                  val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  texts.addView(TextView(this).apply {
+                      text = title
+                      textSize = 15f
+                      setTextColor(getColor(R.color.leaf_on_surface))
+                  })
+                  if (subtitle != null) {
+                      texts.addView(TextView(this).apply {
+                          text = subtitle
+                          textSize = 12f
+                          setTextColor(getColor(R.color.leaf_muted))
+                      })
+                  }
+                  row.addView(texts, LinearLayout.LayoutParams(0, wrapContent, 1f))
+                  if (trailing != null) row.addView(trailing)
+                  card.addView(row, LinearLayout.LayoutParams(matchParent, wrapContent))
+              }
+
+              private fun settingsSwitch(checked: Boolean, onChange: (Boolean) -> Unit): Switch =
+                  Switch(this).apply {
+                      isChecked = checked
+                      setOnCheckedChangeListener { _, value -> onChange(value) }
+                  }
+
+              private fun valueLabel(text: String): TextView =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = 14f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(getColor(R.color.leaf_primary))
+                  }
+
+              private fun confirmThen(message: String, action: String, onConfirm: () -> Unit) {
+                  AlertDialog.Builder(this)
+                      .setMessage(message)
+                      .setPositiveButton(action) { _, _ -> onConfirm() }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun openAppSettings() {
+                  startActivity(
+                      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+                  )
+              }
+
+              // ---------- Polish: motion, haptics and layout ----------
+
+              /** Fades a view in, or shows it instantly when the system asks for reduced motion. */
+              private fun fadeIn(view: View) {
+                  view.visibility = View.VISIBLE
+                  if (!ValueAnimator.areAnimatorsEnabled()) {
+                      view.alpha = 1f
+                      return
+                  }
+                  view.alpha = 0f
+                  view.animate().alpha(1f).setDuration(180).start()
+              }
+
+              private fun haptic(view: View) {
+                  view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+              }
+
+              /** Caps content width on tablets and wide landscape screens so it stays readable. */
+              private fun applyResponsiveLayout() {
+                  val density = resources.displayMetrics.density
+                  val widthDp = resources.configuration.screenWidthDp
+                  val maxContentDp = 640
+                  val sideDp = if (widthDp > maxContentDp) (widthDp - maxContentDp) / 2 else 16
+                  val side = (sideDp * density).toInt()
+                  listOf(homeContainer, dashboardContainer, settingsContainer, tabGrid).forEach { view ->
+                      view.setPaddingRelative(side, view.paddingTop, side, view.paddingBottom)
+                  }
+              }
+
+              // ---------- App lock ----------
+
+              private val authenticators =
+                  BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+              /** Shows the lock screen and asks for biometrics or the device credential. */
+              private fun lock() {
+                  if (!store.appLock) return
+                  val status = getSystemService(BiometricManager::class.java)?.canAuthenticate(authenticators)
+                  if (status != BiometricManager.BIOMETRIC_SUCCESS) {
+                      // No screen lock is set up on this device, so there is nothing to unlock with.
+                      lockOverlay.visibility = View.GONE
+                      return
+                  }
+                  lockOverlay.visibility = View.VISIBLE
+                  authenticate()
+              }
+
+              private fun authenticate() {
+                  val prompt = BiometricPrompt.Builder(this)
+                      .setTitle("Unlock GhostLeaf")
+                      .setAllowedAuthenticators(authenticators)
+                      .build()
+                  prompt.authenticate(
+                      CancellationSignal(),
+                      mainExecutor,
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                              backgroundedAt = 0L
+                              lockOverlay.visibility = View.GONE
+                          }
+                      }
+                  )
+              }
+
+              private fun lockLabel(): String = when (store.lockTimeoutSec) {
+                  0 -> "Immediately"
+                  30 -> "30 seconds"
+                  60 -> "1 minute"
+                  300 -> "5 minutes"
+                  else -> "${store.lockTimeoutSec} seconds"
+              }
+
+              private fun nextLockTimeout(current: Int): Int = when (current) {
+                  0 -> 30
+                  30 -> 60
+                  60 -> 300
+                  else -> 0
+              }
+
+              // ---------- Navigation helpers ----------
+
+              /** Returns the current tab to the start page without closing it. */
+              private fun goHome() {
+                  current.url = ""
+                  urlBar.setText("")
+                  updateSecurityIcon("")
+                  showHomePanel()
+              }
+
+              private fun focusAddressBar() {
+                  urlBar.requestFocus()
+                  urlBar.selectAll()
+                  getSystemService(InputMethodManager::class.java)?.showSoftInput(urlBar, 0)
+              }
+
+              private fun reopenClosedTab() {
+                  val tab = recentlyClosed.removeFirstOrNull()
+                  if (tab == null) {
+                      toast("No recently closed tabs")
+                      return
+                  }
+                  createTab(tab.url, isPrivate = tab.isPrivate, select = true)
+              }
+
+              // ---------- Omnibox security indicator ----------
+
+              /** Padlock for HTTPS, open lock for HTTP, warning for suspicious domains, shield otherwise. */
+              private fun updateSecurityIcon(url: String) {
+                  val assessment = if (url.isBlank()) null else LookalikeDetector.assess(url)
+                  val warning = assessment?.takeIf { it.isSuspicious }
+                  val (icon, color, label) = when {
+                      warning != null -> Triple(R.drawable.ic_warning, R.color.leaf_warning, warning.description)
+                      url.startsWith("https://") -> Triple(R.drawable.ic_lock, R.color.leaf_primary, "Secure connection")
+                      url.startsWith("http://") -> Triple(R.drawable.ic_lock_open, R.color.leaf_muted, "Not secure")
+                      else -> Triple(R.drawable.ic_shield, R.color.leaf_primary, "Protection on")
+                  }
+                  securityIcon.setImageResource(icon)
+                  securityIcon.imageTintList = ColorStateList.valueOf(getColor(color))
+                  securityIcon.contentDescription = label
+              }
+
+              // ---------- Helpers ----------
+
+              private fun toEntry(saved: BrowserStore.SavedLogin): Autocomplete.LoginEntry =
+                  Autocomplete.LoginEntry.Builder()
+                      .guid(saved.guid)
+                      .origin(saved.origin)
+                      .username(saved.username)
+                      .password(saved.password)
+                      .build()
+
+              private fun navigate(input: String) {
+                  if (input.isBlank()) return
+                  current.session.loadUri(toUrl(input))
+                  showPage()
+              }
+
+              /** URLs load directly; plain text goes to the chosen search engine. */
+              private fun toUrl(input: String): String {
+                  val text = input.trim()
+                  return when {
+                      text.startsWith("http://") || text.startsWith("https://") -> text
+                      !text.contains(" ") && text.contains(".") -> "https://$text"
+                      else -> store.searchUrl(text)
+                  }
+              }
+
+              private fun setFullscreen(enabled: Boolean) {
+                  val visibility = if (enabled) View.GONE else View.VISIBLE
+                  toolbar.visibility = visibility
+                  bottomBar.visibility = visibility
+              }
+
+              private fun toast(message: String) {
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+              }
+          }
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/color"
+          cat > "app/src/main/res/color/icon_tint.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_enabled="false" android:color="@color/leaf_on_surface_disabled" />
+              <item android:color="@color/leaf_on_surface" />
+          </selector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_bottom_bar.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface" />
+              <corners
+                  android:topLeftRadius="24dp"
+                  android:topRightRadius="24dp"
+                  android:bottomLeftRadius="0dp"
+                  android:bottomRightRadius="0dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_card.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface" />
+              <corners android:radius="20dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_pill.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface_variant" />
+              <corners android:radius="24dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_tab_card.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface" />
+              <stroke android:width="1dp" android:color="@color/leaf_surface_variant" />
+              <corners android:radius="20dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_tab_card_private.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_private_surface" />
+              <stroke android:width="1.5dp" android:color="@color/leaf_private" />
+              <corners android:radius="20dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_tab_count.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <stroke android:width="2dp" android:color="@color/leaf_on_surface" />
+              <corners android:radius="10dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_tile.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_surface_variant" />
+              <corners android:radius="16dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/bg_unlock.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="@color/leaf_primary" />
+              <corners android:radius="24dp" />
+          </shape>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_back.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_bookmark.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M17,3H7c-1.1,0 -1.99,0.9 -1.99,2L5,21l7,-3 7,3V5c0,-1.1 -0.9,-2 -2,-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_clear.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_forward.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,4l-1.41,1.41L16.17,11H4v2h12.17l-5.58,5.59L12,20l8,-8z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_home.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_lock.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M18,8h-1V6c0,-2.76 -2.24,-5 -5,-5S7,3.24 7,6v2H6c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V10c0,-1.1 -0.9,-2 -2,-2zM12,17c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2zM15.1,8H8.9V6c0,-1.71 1.39,-3.1 3.1,-3.1 1.71,0 3.1,1.39 3.1,3.1v2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_lock_open.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,17c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM18,8h-1V6c0,-2.76 -2.24,-5 -5,-5S7,3.24 7,6h1.9c0,-1.71 1.39,-3.1 3.1,-3.1 1.71,0 3.1,1.39 3.1,3.1v2H6c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V10c0,-1.1 -0.9,-2 -2,-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_more.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,8c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,16c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_refresh.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M17.65,6.35C16.2,4.9 14.21,4 12,4c-4.42,0 -7.99,3.58 -8,8s3.58,8 8,8c3.73,0 6.84,-2.55 7.73,-6h-2.08c-0.82,2.33 -3.04,4 -5.65,4 -3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6c1.66,0 3.14,0.69 4.22,1.78L13,11h7V4l-2.35,2.35z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_search.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_shield.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12V5l-9,-4z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_warning.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M1,21h22L12,2 1,21zM12,18h-2v-2h2v2zM12,14h-2v-4h2v4z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/layout"
+          cat > "app/src/main/res/layout/activity_main.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/leaf_bg"
+              android:fitsSystemWindows="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical">
+
+              <!-- Top: back, forward and the omnibox -->
+              <LinearLayout
+                  android:id="@+id/toolbar"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:paddingStart="@dimen/spacing_sm"
+                  android:paddingEnd="@dimen/spacing_md"
+                  android:paddingTop="@dimen/spacing_sm"
+                  android:paddingBottom="@dimen/spacing_sm"
+                  android:gravity="center_vertical">
+
+                  <Button
+                      android:id="@+id/backBtn"
+                      android:layout_width="@dimen/touch_target"
+                      android:layout_height="@dimen/touch_target"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_back"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="Back"
+                      android:enabled="false"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/forwardBtn"
+                      android:layout_width="@dimen/touch_target"
+                      android:layout_height="@dimen/touch_target"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_forward"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="Forward"
+                      android:enabled="false"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+
+                  <LinearLayout
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/omnibox_height"
+                      android:layout_weight="1"
+                      android:layout_marginStart="@dimen/spacing_xs"
+                      android:orientation="horizontal"
+                      android:background="@drawable/bg_pill"
+                      android:gravity="center_vertical"
+                      android:paddingStart="@dimen/spacing_md"
+                      android:paddingEnd="@dimen/spacing_xs">
+
+                      <!-- Security state: padlock, open lock, warning or shield -->
+                      <ImageView
+                          android:id="@+id/securityIcon"
+                          android:layout_width="18dp"
+                          android:layout_height="18dp"
+                          android:src="@drawable/ic_shield"
+                          android:contentDescription="Connection security" />
+
+                      <EditText
+                          android:id="@+id/urlBar"
+                          android:layout_width="0dp"
+                          android:layout_height="match_parent"
+                          android:layout_weight="1"
+                          android:background="@null"
+                          android:hint="Search or enter address"
+                          android:textColor="@color/leaf_on_surface"
+                          android:textColorHint="@color/leaf_muted"
+                          android:textSize="15sp"
+                          android:paddingStart="@dimen/spacing_sm"
+                          android:inputType="textUri"
+                          android:imeOptions="actionGo"
+                          android:singleLine="true"
+                          android:selectAllOnFocus="true" />
+
+                      <Button
+                          android:id="@+id/clearBtn"
+                          android:layout_width="@dimen/touch_target"
+                          android:layout_height="@dimen/touch_target"
+                          android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:drawableTop="@drawable/ic_clear"
+                          android:drawableTint="@color/icon_tint"
+                          android:contentDescription="Clear address"
+                          android:minWidth="0dp"
+                          android:minHeight="0dp"
+                          android:padding="0dp"
+                          android:text=""
+                          android:visibility="gone"
+                          android:stateListAnimator="@null" />
+
+                      <Button
+                          android:id="@+id/reloadBtn"
+                          android:layout_width="@dimen/touch_target"
+                          android:layout_height="@dimen/touch_target"
+                          android:background="?android:attr/selectableItemBackgroundBorderless"
+                          android:drawableTop="@drawable/ic_refresh"
+                          android:drawableTint="@color/icon_tint"
+                          android:contentDescription="Reload page"
+                          android:minWidth="0dp"
+                          android:minHeight="0dp"
+                          android:padding="0dp"
+                          android:text=""
+                          android:stateListAnimator="@null" />
+                  </LinearLayout>
+              </LinearLayout>
+
+              <!-- Find in page bar, hidden until opened from the menu -->
+              <LinearLayout
+                  android:id="@+id/findBar"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:paddingStart="@dimen/spacing_md"
+                  android:paddingEnd="@dimen/spacing_md"
+                  android:paddingBottom="@dimen/spacing_sm"
+                  android:gravity="center_vertical"
+                  android:visibility="gone">
+
+                  <EditText
+                      android:id="@+id/findInput"
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/omnibox_height"
+                      android:layout_weight="1"
+                      android:background="@drawable/bg_pill"
+                      android:paddingStart="@dimen/spacing_lg"
+                      android:paddingEnd="@dimen/spacing_lg"
+                      android:hint="Find in page"
+                      android:textColor="@color/leaf_on_surface"
+                      android:textColorHint="@color/leaf_muted"
+                      android:imeOptions="actionSearch"
+                      android:inputType="text"
+                      android:singleLine="true" />
+
+                  <Button
+                      android:id="@+id/findPrev"
+                      android:layout_width="@dimen/touch_target"
+                      android:layout_height="@dimen/touch_target"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:text="↑"
+                      android:textColor="@color/leaf_on_surface"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/findNext"
+                      android:layout_width="@dimen/touch_target"
+                      android:layout_height="@dimen/touch_target"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:text="↓"
+                      android:textColor="@color/leaf_on_surface"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/findClose"
+                      android:layout_width="@dimen/touch_target"
+                      android:layout_height="@dimen/touch_target"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:text="✕"
+                      android:textColor="@color/leaf_on_surface"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:stateListAnimator="@null" />
+              </LinearLayout>
+
+              <ProgressBar
+                  android:id="@+id/progress"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="3dp"
+                  android:indeterminate="true"
+                  android:indeterminateTint="@color/leaf_primary"
+                  android:visibility="gone" />
+
+              <!-- Page content: the engine view, with the native home panel above it -->
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+
+                  <org.mozilla.geckoview.GeckoView
+                      android:id="@+id/geckoView"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+
+                  <ScrollView
+                      android:id="@+id/homeScroll"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:background="@color/leaf_bg"
+                      android:fillViewport="true"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:id="@+id/homeContainer"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical"
+                          android:paddingStart="@dimen/spacing_lg"
+                          android:paddingEnd="@dimen/spacing_lg"
+                          android:paddingTop="@dimen/spacing_lg"
+                          android:paddingBottom="@dimen/spacing_lg" />
+                  </ScrollView>
+
+                  <!-- Tab switcher overlay: normal and private tabs are shown separately -->
+                  <LinearLayout
+                      android:id="@+id/tabSwitcher"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:orientation="vertical"
+                      android:background="@color/leaf_bg"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal"
+                          android:gravity="center_vertical"
+                          android:paddingStart="@dimen/spacing_lg"
+                          android:paddingEnd="@dimen/spacing_sm"
+                          android:paddingTop="@dimen/spacing_md"
+                          android:paddingBottom="@dimen/spacing_sm">
+
+                          <TextView
+                              android:id="@+id/tabSwitcherTitle"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="Tabs"
+                              android:textColor="@color/leaf_on_surface"
+                              android:textSize="22sp"
+                              android:textStyle="bold" />
+
+                          <Button
+                              android:id="@+id/tabSwitcherDone"
+                              android:layout_width="wrap_content"
+                              android:layout_height="@dimen/touch_target"
+                              android:background="?android:attr/selectableItemBackgroundBorderless"
+                              android:text="Done"
+                              android:textColor="@color/leaf_primary"
+                              android:textStyle="bold"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:paddingStart="@dimen/spacing_md"
+                              android:paddingEnd="@dimen/spacing_md"
+                              android:stateListAnimator="@null" />
+                      </LinearLayout>
+
+                      <ScrollView
+                          android:layout_width="match_parent"
+                          android:layout_height="0dp"
+                          android:layout_weight="1">
+
+                          <LinearLayout
+                              android:id="@+id/tabGrid"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:paddingStart="@dimen/spacing_sm"
+                              android:paddingEnd="@dimen/spacing_sm"
+                              android:paddingBottom="@dimen/spacing_lg" />
+                      </ScrollView>
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal"
+                          android:paddingStart="@dimen/spacing_md"
+                          android:paddingEnd="@dimen/spacing_md"
+                          android:paddingTop="@dimen/spacing_sm"
+                          android:paddingBottom="@dimen/spacing_md">
+
+                          <Button
+                              android:id="@+id/tabNewBtn"
+                              android:layout_width="0dp"
+                              android:layout_height="@dimen/touch_target"
+                              android:layout_weight="1"
+                              android:layout_marginEnd="@dimen/spacing_xs"
+                              android:background="@drawable/bg_tab_card"
+                              android:text="+ Tab"
+                              android:textColor="@color/leaf_on_surface"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:stateListAnimator="@null" />
+
+                          <Button
+                              android:id="@+id/tabNewPrivateBtn"
+                              android:layout_width="0dp"
+                              android:layout_height="@dimen/touch_target"
+                              android:layout_weight="1"
+                              android:layout_marginStart="@dimen/spacing_xs"
+                              android:layout_marginEnd="@dimen/spacing_xs"
+                              android:background="@drawable/bg_tab_card_private"
+                              android:text="+ Private"
+                              android:textColor="@color/leaf_private"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:stateListAnimator="@null" />
+
+                          <Button
+                              android:id="@+id/tabCloseAllBtn"
+                              android:layout_width="0dp"
+                              android:layout_height="@dimen/touch_target"
+                              android:layout_weight="1"
+                              android:layout_marginStart="@dimen/spacing_xs"
+                              android:background="@drawable/bg_tab_card"
+                              android:text="Close all"
+                              android:textColor="@color/leaf_muted"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:stateListAnimator="@null" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <!-- LeafShield dashboard overlay: real protection status and statistics -->
+                  <ScrollView
+                      android:id="@+id/dashboardScroll"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:background="@color/leaf_bg"
+                      android:fillViewport="true"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:id="@+id/dashboardContainer"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical"
+                          android:paddingStart="@dimen/spacing_lg"
+                          android:paddingEnd="@dimen/spacing_lg"
+                          android:paddingTop="@dimen/spacing_md"
+                          android:paddingBottom="@dimen/spacing_lg" />
+                  </ScrollView>
+
+                  <!-- Settings overlay -->
+                  <ScrollView
+                      android:id="@+id/settingsScroll"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:background="@color/leaf_bg"
+                      android:fillViewport="true"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:id="@+id/settingsContainer"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical"
+                          android:paddingStart="@dimen/spacing_lg"
+                          android:paddingEnd="@dimen/spacing_lg"
+                          android:paddingTop="@dimen/spacing_md"
+                          android:paddingBottom="@dimen/spacing_lg" />
+                  </ScrollView>
+              </FrameLayout>
+
+              <!-- Bottom navigation: Home, Bookmarks, Search, Tabs, More -->
+              <LinearLayout
+                  android:id="@+id/bottomBar"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:background="@drawable/bg_bottom_bar"
+                  android:elevation="8dp"
+                  android:paddingStart="@dimen/spacing_sm"
+                  android:paddingEnd="@dimen/spacing_sm"
+                  android:paddingTop="@dimen/spacing_xs"
+                  android:paddingBottom="@dimen/spacing_md"
+                  android:gravity="center_vertical">
+
+                  <Button
+                      android:id="@+id/homeNavBtn"
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/touch_target"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_home"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="Home"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/bookmarksNavBtn"
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/touch_target"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_bookmark"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="Bookmarks"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/searchNavBtn"
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/touch_target"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_search"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="Search"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/tabsBtn"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:layout_marginStart="@dimen/spacing_xs"
+                      android:layout_marginEnd="@dimen/spacing_xs"
+                      android:background="@drawable/bg_tab_count"
+                      android:contentDescription="Open tabs"
+                      android:textColor="@color/leaf_on_surface"
+                      android:textStyle="bold"
+                      android:textSize="14sp"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text="1"
+                      android:stateListAnimator="@null" />
+
+                  <Button
+                      android:id="@+id/menuBtn"
+                      android:layout_width="0dp"
+                      android:layout_height="@dimen/touch_target"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackgroundBorderless"
+                      android:drawableTop="@drawable/ic_more"
+                      android:drawableTint="@color/icon_tint"
+                      android:contentDescription="More"
+                      android:minWidth="0dp"
+                      android:minHeight="0dp"
+                      android:padding="0dp"
+                      android:text=""
+                      android:stateListAnimator="@null" />
+              </LinearLayout>
+              </LinearLayout>
+
+              <!-- Lock screen: covers everything until the user unlocks -->
+              <FrameLayout
+                  android:id="@+id/lockOverlay"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@color/leaf_bg"
+                  android:clickable="true"
+                  android:focusable="true"
+                  android:visibility="gone">
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:gravity="center"
+                      android:orientation="vertical"
+                      android:padding="@dimen/spacing_lg">
+
+                      <ImageView
+                          android:layout_width="56dp"
+                          android:layout_height="56dp"
+                          android:src="@drawable/ic_lock"
+                          android:tint="@color/leaf_primary"
+                          android:contentDescription="Locked" />
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="@dimen/spacing_lg"
+                          android:text="GhostLeaf is locked"
+                          android:textColor="@color/leaf_on_surface"
+                          android:textSize="22sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="@dimen/spacing_sm"
+                          android:text="Unlock with your fingerprint, face or screen lock."
+                          android:textColor="@color/leaf_muted"
+                          android:textSize="14sp" />
+
+                      <Button
+                          android:id="@+id/unlockBtn"
+                          android:layout_width="wrap_content"
+                          android:layout_height="@dimen/touch_target"
+                          android:layout_marginTop="@dimen/spacing_lg"
+                          android:background="@drawable/bg_unlock"
+                          android:paddingStart="@dimen/spacing_lg"
+                          android:paddingEnd="@dimen/spacing_lg"
+                          android:text="Unlock"
+                          android:textColor="@color/leaf_bg"
+                          android:textStyle="bold"
+                          android:minWidth="0dp"
+                          android:minHeight="0dp"
+                          android:stateListAnimator="@null" />
+                  </LinearLayout>
+              </FrameLayout>
+          </FrameLayout>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/colors.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- GhostLeaf palette (dark by default) -->
+              <color name="leaf_bg">#0B0F10</color>
+              <color name="leaf_surface">#141A1C</color>
+              <color name="leaf_surface_variant">#1F2A2D</color>
+              <color name="leaf_primary">#5EEAD4</color>
+              <color name="leaf_on_surface">#F9FAFB</color>
+              <color name="leaf_muted">#9CA3AF</color>
+              <color name="leaf_on_surface_disabled">#669CA3AF</color>
+              <color name="leaf_private">#A78BFA</color>
+              <color name="leaf_private_surface">#231C3D</color>
+              <color name="leaf_warning">#F59E0B</color>
+              <color name="leaf_danger">#EF4444</color>
+          </resources>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/dimens.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- Spacing scale (4dp base) -->
+              <dimen name="spacing_xs">4dp</dimen>
+              <dimen name="spacing_sm">8dp</dimen>
+              <dimen name="spacing_md">12dp</dimen>
+              <dimen name="spacing_lg">16dp</dimen>
+
+              <!-- Shapes and touch targets -->
+              <dimen name="radius_pill">24dp</dimen>
+              <dimen name="touch_target">48dp</dimen>
+              <dimen name="omnibox_height">48dp</dimen>
+          </resources>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/strings.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">GhostLeaf</string>
+          </resources>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/themes.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.GhostLeaf" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:colorPrimary">@color/leaf_primary</item>
+                  <item name="android:colorAccent">@color/leaf_primary</item>
+                  <item name="android:windowBackground">@color/leaf_bg</item>
+                  <item name="android:statusBarColor">@color/leaf_bg</item>
+                  <item name="android:navigationBarColor">@color/leaf_surface</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          MINIBROWSER_EOF
+
+          cat > "build.gradle.kts" << 'MINIBROWSER_EOF'
+          // AGP 9.x includes built-in Kotlin support, so no separate Kotlin plugin is needed.
+          plugins {
+              id("com.android.application") version "9.5.3" apply false
+              id("com.android.library") version "9.5.3" apply false
+          }
+          MINIBROWSER_EOF
+
+          mkdir -p "docs"
+          cat > "docs/AUDIT.md" << 'MINIBROWSER_EOF'
+          # Audit of the GhostLeaf specification
+
+          ## Verdict
+          The specification is a strong product vision with honest security language. It is not buildable as one release. It describes a full desktop and Android browser, a password manager, an original filter engine, threat intelligence, passkeys, banking mode, and identity containers. Several of those depend on engine capabilities that have not been verified. The right path is to ship a secure Android browser in phases, and prove each security claim before marketing it.
+
+          ## What the specification gets right
+          - It treats the engine as the foundation and forbids a home-grown renderer.
+          - It requires isolation to be proven, not assumed, and asks for documented gaps.
+          - It separates what the engine provides from what GhostLeaf adds.
+          - It limits claims: it does not promise anonymity, complete YouTube ad removal, or bank safety.
+          - Its lock design is sound: biometrics through system APIs, no stored secrets, relock on background, hidden previews.
+
+          ## Gaps, contradictions and risks
+          | Area | Issue | Recommendation |
+          |---|---|---|
+          | Scope | Desktop, Android, password manager, threat intelligence, passkeys, banking mode, and containers in one spec. | Phase it: Android browser first, then security features one at a time. |
+          | Identity isolation | GeckoView on Android runs one profile per runtime. Separate persistent identities need separate engine profiles or processes, which is unverified. | Prototype isolation before the UI promises it. Until then, offer private tabs only. |
+          | Full Site Isolation | Gecko's Android process model is not confirmed for this build. | Test the shipped engine for process separation and document the result. |
+          | Passkeys | WebAuthn and Credential Manager support in GeckoView is unverified. | Test on Android 13+ devices. Do not advertise passkeys until tested. |
+          | Safe Browsing | Licensing and availability in GeckoView are unconfirmed. | Confirm with Mozilla's terms before shipping. |
+          | Banking mode | The RBI Bank Links source is named, but no refresh or signing process is defined. Unauthenticated domain lists are a risk. | Define signed list updates and a review process. Describe it as a restriction, never as a safety guarantee. |
+          | Filter engine | Writing an original engine is feasible. Community lists are still needed for coverage. | Start with the GhostLeaf rule format and an adapter for the engine's request hooks. |
+          | Stack | Flutter plus Kotlin adds a bridge to every security-sensitive path. | For the Android MVP, use Kotlin only. Revisit Flutter for desktop. |
+          | Platform | "Android 13 and later" is not stated in the build settings. | Set minSdk 33. Done in this build. |
+          | Storage | The spec forbids plaintext passwords, but the current build stores saved logins unencrypted in app-private preferences. | Move to Android Keystore-backed encryption before any password feature ships. |
+          | Incomplete text | The document ends mid-sentence, and it contains an external image link. | Complete the document and replace the image with owned assets. |
+          | Licensing | GeckoView's Mozilla Public License and the store policies are not addressed. | Add a licence review and a privacy policy before release. |
+
+          ## Status of the specification
+          | Section | Status in this build |
+          |---|---|
+          | 3. Browser interface, home screen, bottom navigation | Built: home screen, five-button bottom bar, omnibox security icon. |
+          | 3. Navigation controls | Partial: back, forward, reload, find in page, desktop site, fullscreen, share, downloads. |
+          | 4. Tab management | Partial: grid, close, close all, private tabs, reopen closed tab. Missing: previews, favicons, search, long-press actions. |
+          | 5. Identities | Not built. Only private and normal sessions exist. |
+          | 6. Financial containers and banking mode | Not built. |
+          | 7. App lock | Built: launch lock, background timeout, device credential fallback, screenshot protection. |
+          | 8. Engine and isolation | Not verified. |
+          | 9. Filter engine | Not built beyond the engine's content-blocking events and the tracker-blocking setting. |
+          | 10. Threat intelligence | Partial: local lookalike and punycode heuristics in Leafshield. Missing: Safe Browsing, signed threat data. |
+          | 11. Passwords and passkeys | Partial: saved logins without encryption. Missing: passkeys and encrypted vault. |
+          | 12. Permissions | Partial: Android permission status and shortcuts. Missing: per-site controls. |
+          | 13. Privacy controls | Partial: tracker blocking, private tabs, history and data clearing. |
+
+          ## Recommended next phases
+          1. Harden the Android browser: test on device, fix runtime issues, and add crash reporting.
+          2. Verify engine claims: process isolation, private storage separation, WebAuthn, and content-blocking hooks. Write the results down.
+          3. Encrypt saved logins with the Android Keystore.
+          4. Prototype identity containers against the verified engine behaviour.
+          5. Add the GhostLeaf rule format and signed filter updates.
+          6. Add banking-only mode with a reviewed, signed domain list.
+          7. Consider desktop only after the Android product is stable.
+          MINIBROWSER_EOF
+
+          mkdir -p "docs"
+          cat > "docs/DESIGN.md" << 'MINIBROWSER_EOF'
+          # GhostLeaf design system
+
+          ## Principles
+          - Dark by default. Calm surfaces, with colour used for state: teal for protection, violet for private, amber for warnings, red for danger.
+          - Thumb-first navigation: primary controls sit in the bottom bar.
+          - Private by default: private identity is visually distinct everywhere it appears.
+
+          ## Palette
+          | Token | Colour | Use |
+          |---|---|---|
+          | leaf_bg | #0B0F10 | Main background |
+          | leaf_surface | #141A1C | Toolbar, cards |
+          | leaf_surface_variant | #1F2A2D | Address field, chips |
+          | leaf_primary | #5EEAD4 | Accent, protected state |
+          | leaf_on_surface | #F9FAFB | Primary text |
+          | leaf_muted | #9CA3AF | Secondary text |
+          | leaf_private | #A78BFA | Private identity |
+          | leaf_warning | #F59E0B | Suspicious site, warnings |
+          | leaf_danger | #EF4444 | Dangerous state |
+
+          ## Layout
+          - Top: back, forward, and the address field (security icon, address, clear, reload).
+          - Bottom: Home, Bookmarks, Search, Tabs, More.
+          - Overlays: home, tab switcher, security dashboard, settings, and the lock screen.
+
+          ## Accessibility and motion
+          - Touch targets are at least 48dp. Text uses scalable sp units.
+          - Overlay fades are skipped when the system asks for reduced motion.
+          MINIBROWSER_EOF
+
+          mkdir -p "docs"
+          cat > "docs/SECURITY-NOTES.md" << 'MINIBROWSER_EOF'
+          # GhostLeaf security notes (current build)
+
+          ## Implemented
+          - App lock on launch and after the chosen background timeout, using the system biometric prompt with device credential fallback. If the device has no screen lock, GhostLeaf is not locked and the settings say so.
+          - Screenshots and recent-app previews are blocked for the whole app (FLAG_SECURE).
+          - Private tabs: separate private browsing sessions, no history, and they never offer to save passwords.
+          - Lookalike and punycode address warnings through Leafshield.
+
+          ## Not implemented (see AUDIT.md)
+          - Persistent separate identities (containers) and financial containers.
+          - Banking-only mode.
+          - Passkeys and WebAuthn verification.
+          - Local threat-data updates and Safe Browsing.
+          - Verified Full Site Isolation on Android.
+          - Encrypted password storage. Saved passwords currently sit in app-private preferences without encryption.
+          MINIBROWSER_EOF
+
+          cat > "gradle.properties" << 'MINIBROWSER_EOF'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          MINIBROWSER_EOF
+
+          mkdir -p "leafshield"
+          cat > "leafshield/README.md" << 'MINIBROWSER_EOF'
+          # Leafshield
+
+          GhostLeaf's independent security shield engine. This module has no Android or GeckoView dependencies.
+
+          Current contents:
+          - `LookalikeDetector`: flags internationalised (punycode) hosts and one-character typo-squats of protected brands.
+
+          Planned: local threat-data verification, a documented rule format, and the content-filter adapter.
+          MINIBROWSER_EOF
+
+          mkdir -p "leafshield"
+          cat > "leafshield/build.gradle.kts" << 'MINIBROWSER_EOF'
+          plugins {
+              id("com.android.library")
+          }
+
+          android {
+              namespace = "com.ghostleaf.shield"
+              compileSdk {
+                  version = release(37) {
+                      minorApiLevel = 2
+                  }
+              }
+
+              defaultConfig {
+                  minSdk = 33
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          MINIBROWSER_EOF
+
+          mkdir -p "leafshield/src/main"
+          cat > "leafshield/src/main/AndroidManifest.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest />
+          MINIBROWSER_EOF
+
+          mkdir -p "leafshield/src/main/java/com/ghostleaf/shield"
+          cat > "leafshield/src/main/java/com/ghostleaf/shield/LookalikeDetector.kt" << 'MINIBROWSER_EOF'
+          package com.ghostleaf.shield
+
+          /**
+           * Leafshield: GhostLeaf's independent security shield engine.
+           *
+           * These are heuristics. A warning asks the user to check the address; it is not a verdict on the site.
+           * Pure Kotlin with no Android or engine dependencies, so it can be unit tested on its own.
+           */
+          object LookalikeDetector {
+
+              sealed class Assessment(val description: String, val isSuspicious: Boolean) {
+                  object Safe : Assessment("", false)
+                  object Punycode : Assessment("Internationalised domain name", true)
+                  class Lookalike(val brand: String) : Assessment("Possible lookalike of $brand", true)
+              }
+
+              /** Commonly imitated brands. Extend this from a reviewed, versioned list. */
+              private val protectedBrands = listOf(
+                  "google", "paypal", "amazon", "apple", "microsoft", "facebook",
+                  "instagram", "netflix", "youtube", "whatsapp", "github"
+              )
+
+              fun assess(url: String): Assessment {
+                  val host = hostOf(url)
+                  if (host.isEmpty()) return Assessment.Safe
+                  if (host.split('.').any { it.startsWith("xn--") }) return Assessment.Punycode
+
+                  val label = host.removePrefix("www.").substringBefore('.')
+                  if (label.length < 4) return Assessment.Safe
+
+                  for (brand in protectedBrands) {
+                      // One character away from a brand is the classic typo-squat pattern, e.g. "paypa1"
+                      if (label != brand && editDistance(label, brand) == 1) return Assessment.Lookalike(brand)
+                  }
+                  return Assessment.Safe
+              }
+
+              fun hostOf(url: String): String {
+                  val afterScheme = url.trim().lowercase().substringAfter("://", "")
+                  return afterScheme.substringBefore('/').substringBefore('?').substringBefore(':')
+              }
+
+              private fun editDistance(a: String, b: String): Int {
+                  val row = IntArray(b.length + 1) { it }
+                  for (i in 1..a.length) {
+                      var previous = row[0]
+                      row[0] = i
+                      for (j in 1..b.length) {
+                          val old = row[j]
+                          val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                          row[j] = minOf(row[j] + 1, row[j - 1] + 1, previous + cost)
+                          previous = old
+                      }
+                  }
+                  return row[b.length]
+              }
+          }
+          MINIBROWSER_EOF
+
+          cat > "settings.gradle.kts" << 'MINIBROWSER_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  // GeckoView is published by Mozilla here
+                  maven { url = uri("https://maven.mozilla.org/maven2/") }
+              }
+          }
+          rootProject.name = "GhostLeaf"
+          include(":app")
+          include(":leafshield")
+          MINIBROWSER_EOF
+
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle 9.8.2
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.8.2'
+          cache-provider: basic
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Summarize build errors
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Build errors"
+            echo '```'
+            grep -E "^e: |What went wrong|Could not|Compilation error|FAILURE|error:|AAR metadata" -A12 build.log | head -n 300
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: MiniBrowser-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

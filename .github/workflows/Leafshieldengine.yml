@@ -1,0 +1,317 @@
+name: LeafShield CI & Runtime Probe APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      geckoview_version:
+        description: "Exact Mozilla GeckoView version (or 'auto' for latest Mozilla Maven release)"
+        required: false
+        default: 'auto'
+        type: string
+      geckoview_artifact:
+        description: 'Target GeckoView Maven artifact'
+        required: false
+        default: 'geckoview-arm64-v8a'
+        type: choice
+        options:
+          - geckoview-arm64-v8a
+          - geckoview
+          - geckoview-omni
+          - geckoview-armeabi-v7a
+          - geckoview-x86_64
+      build_probe_apk:
+        description: 'Build & upload downloadable LeafShield Runtime Probe APK'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leafshield-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-tests:
+    name: 1. Core Security, Manifest & Unit Tests
+    runs-on: ubuntu-latest
+    outputs:
+      root: ${{ steps.locate.outputs.root }}
+      has_probe: ${{ steps.locate.outputs.has_probe }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Locate LeafShield directory
+        id: locate
+        shell: bash
+        run: |
+          if [ -f "extension/manifest.json" ]; then
+            ROOT="."
+          elif [ -f "LeafShield-GeckoView-Integration/extension/manifest.json" ]; then
+            ROOT="LeafShield-GeckoView-Integration"
+          else
+            echo "::error::Could not locate LeafShield extension/manifest.json"
+            exit 1
+          fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          if [ -d "$ROOT/android-host-probe" ] && [ -f "$ROOT/probe-extension/manifest.json" ]; then
+            echo "has_probe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_probe=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Detected LeafShield root: $ROOT"
+
+      - name: Verify SHA-256 checksums (core engine & host files)
+        shell: bash
+        run: |
+          ROOT="${{ steps.locate.outputs.root }}"
+          if [ -f "$ROOT/SHA256SUMS.txt" ]; then
+            grep -E 'LeafShield-GeckoView-Integration/(extension|android-host|tests|probe-extension)/' "$ROOT/SHA256SUMS.txt" > /tmp/core.sha256 || true
+            if [ -s /tmp/core.sha256 ]; then
+              if [ "$ROOT" = "." ]; then
+                sed 's|  LeafShield-GeckoView-Integration/|  ./|' /tmp/core.sha256 | sha256sum -c -
+              else
+                sha256sum -c /tmp/core.sha256
+              fi
+            fi
+          else
+            echo "No SHA256SUMS.txt found; skipping checksum step."
+          fi
+
+      - name: Audit extension manifest CSP & script inventory
+        shell: bash
+        run: |
+          ROOT="${{ steps.locate.outputs.root }}"
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const root = process.argv[1];
+            const manifest = JSON.parse(fs.readFileSync(path.join(root, 'extension/manifest.json'), 'utf8'));
+            if (manifest.browser_specific_settings?.gecko?.id !== 'leafshield@leafshield.local') {
+              throw new Error('Unexpected Gecko extension ID');
+            }
+            const csp = manifest.content_security_policy || '';
+            if (!csp.includes(\"default-src 'none'\") || !csp.includes(\"connect-src 'none'\")) {
+              throw new Error('Manifest CSP must enforce zero-egress default-src/connect-src none');
+            }
+            if (Array.isArray(manifest.web_accessible_resources) && manifest.web_accessible_resources.length > 0) {
+              throw new Error('web_accessible_resources must stay empty');
+            }
+            for (const rel of manifest.background.scripts) {
+              const p = path.join(root, 'extension', rel);
+              if (!fs.existsSync(p)) throw new Error('Missing background script: ' + rel);
+            }
+            console.log('Manifest audit PASSED:', manifest.background.scripts.length, 'scripts verified.');
+          " "$ROOT"
+
+      - name: Run LeafShield security & contract tests
+        shell: bash
+        run: |
+          ROOT="${{ steps.locate.outputs.root }}"
+          node --test "$ROOT/tests/leafshield.test.js"
+
+  compile-host:
+    name: 2. Compile Android Host Bridge (GeckoView)
+    needs: core-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle 8.11.1 (open-source basic cache)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
+          cache-provider: basic
+
+      - name: Resolve GeckoView version from Mozilla Maven
+        id: gv
+        shell: bash
+        run: |
+          ARTIFACT="${{ inputs.geckoview_artifact || 'geckoview-arm64-v8a' }}"
+          REQ_VER="${{ inputs.geckoview_version || 'auto' }}"
+          if [ "$REQ_VER" = "auto" ] || [ -z "$REQ_VER" ]; then
+            RESOLVED=$(curl -fsSL "https://maven.mozilla.org/maven2/org/mozilla/geckoview/${ARTIFACT}/maven-metadata.xml" | python3 -c "import sys, xml.etree.ElementTree as ET; t=ET.parse(sys.stdin); r=t.findtext('./versioning/release') or t.findtext('./versioning/latest') or [v.text for v in t.findall('./versioning/versions/version') if v.text][-1]; print(r.strip())")
+          else
+            RESOLVED="$REQ_VER"
+          fi
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "version=$RESOLVED" >> "$GITHUB_OUTPUT"
+          echo "Resolved org.mozilla.geckoview:${ARTIFACT}:${RESOLVED}"
+
+      - name: Stage isolated Android library project
+        shell: bash
+        run: |
+          ROOT="$PWD/${{ needs.core-tests.outputs.root }}"
+          STAGE="$RUNNER_TEMP/leafshield-host-compile"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/app/src/main/java/org/leafshield/geckoview"
+          mkdir -p "$STAGE/app/src/main/assets/leafshield"
+
+          cp "$ROOT"/android-host/*.kt "$STAGE/app/src/main/java/org/leafshield/geckoview/"
+          cp -r "$ROOT"/extension/* "$STAGE/app/src/main/assets/leafshield/"
+
+          cat > "$STAGE/gradle.properties" << 'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > "$STAGE/settings.gradle.kts" << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven("https://maven.mozilla.org/maven2/")
+              }
+          }
+          rootProject.name = "LeafShieldHostCompile"
+          include(":app")
+          EOF
+
+          cat > "$STAGE/build.gradle.kts" << 'EOF'
+          plugins {
+              id("com.android.library") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.10" apply false
+          }
+          EOF
+
+          cat > "$STAGE/app/src/main/AndroidManifest.xml" << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+          EOF
+
+          cat > "$STAGE/app/build.gradle.kts" << EOF
+          plugins {
+              id("com.android.library")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "org.leafshield.geckoview"
+              compileSdk = 35
+              defaultConfig {
+                  minSdk = 26
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          dependencies {
+              implementation("org.mozilla.geckoview:${{ steps.gv.outputs.artifact }}:${{ steps.gv.outputs.version }}")
+          }
+          EOF
+
+      - name: Compile LeafShield Kotlin host library
+        working-directory: ${{ runner.temp }}/leafshield-host-compile
+        run: gradle :app:compileDebugKotlin :app:assembleDebug --no-daemon --stacktrace
+
+  build-probe-apk:
+    name: 3. Build On-Device Runtime Probe APK
+    needs: [ core-tests, compile-host ]
+    if: needs.core-tests.outputs.has_probe == 'true' && (github.event_name != 'workflow_dispatch' || inputs.build_probe_apk != false)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle 8.11.1 (open-source basic cache)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
+          cache-provider: basic
+
+      - name: Resolve GeckoView version from Mozilla Maven
+        id: gv
+        shell: bash
+        run: |
+          ARTIFACT="${{ inputs.geckoview_artifact || 'geckoview-arm64-v8a' }}"
+          REQ_VER="${{ inputs.geckoview_version || 'auto' }}"
+          if [ "$REQ_VER" = "auto" ] || [ -z "$REQ_VER" ]; then
+            RESOLVED=$(curl -fsSL "https://maven.mozilla.org/maven2/org/mozilla/geckoview/${ARTIFACT}/maven-metadata.xml" | python3 -c "import sys, xml.etree.ElementTree as ET; t=ET.parse(sys.stdin); r=t.findtext('./versioning/release') or t.findtext('./versioning/latest') or [v.text for v in t.findall('./versioning/versions/version') if v.text][-1]; print(r.strip())")
+          else
+            RESOLVED="$REQ_VER"
+          fi
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "version=$RESOLVED" >> "$GITHUB_OUTPUT"
+          echo "Building Probe APK against org.mozilla.geckoview:${ARTIFACT}:${RESOLVED}"
+
+      - name: Stage Probe Android app with production LeafShield modules
+        shell: bash
+        run: |
+          ROOT="$PWD/${{ needs.core-tests.outputs.root }}"
+          STAGE="$RUNNER_TEMP/leafshield-runtime-probe"
+          rm -rf "$STAGE"
+          cp -r "$ROOT/android-host-probe" "$STAGE"
+
+          mkdir -p "$STAGE/app/src/main/java/org/leafshield/geckoview"
+          cp "$ROOT"/android-host/*.kt "$STAGE/app/src/main/java/org/leafshield/geckoview/"
+
+          mkdir -p "$STAGE/app/src/main/assets/leafshield/src"
+          cp "$ROOT"/extension/src/leafshield-*.js "$STAGE/app/src/main/assets/leafshield/src/"
+          cp "$ROOT/probe-extension/manifest.json" "$STAGE/app/src/main/assets/leafshield/manifest.json"
+          cp "$ROOT/probe-extension/probe-background.js" "$STAGE/app/src/main/assets/leafshield/probe-background.js"
+
+      - name: Assemble LeafShield Runtime Probe APK
+        working-directory: ${{ runner.temp }}/leafshield-runtime-probe
+        run: |
+          gradle :app:assembleDebug \
+            -PleafshieldGeckoViewArtifact="${{ steps.gv.outputs.artifact }}" \
+            -PleafshieldGeckoViewVersion="${{ steps.gv.outputs.version }}" \
+            --no-daemon --stacktrace
+
+      - name: Generate APK SHA-256 checksum
+        shell: bash
+        run: |
+          OUT_DIR="$RUNNER_TEMP/leafshield-probe-artifacts"
+          mkdir -p "$OUT_DIR"
+          cp "$RUNNER_TEMP/leafshield-runtime-probe/app/build/outputs/apk/debug/app-debug.apk" \
+             "$OUT_DIR/leafshield-runtime-probe-debug.apk"
+          (cd "$OUT_DIR" && sha256sum leafshield-runtime-probe-debug.apk > leafshield-runtime-probe-debug.apk.sha256)
+          cat "$OUT_DIR/leafshield-runtime-probe-debug.apk.sha256"
+
+      - name: Upload Probe APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: leafshield-runtime-probe-apk-${{ steps.gv.outputs.artifact }}
+          path: ${{ runner.temp }}/leafshield-probe-artifacts/
+          retention-days: 14

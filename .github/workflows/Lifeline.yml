@@ -322,6 +322,7 @@ jobs:
           import android.os.Environment
           import android.view.View
           import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
           import android.widget.Button
           import android.widget.EditText
           import android.widget.ImageView
@@ -367,6 +368,9 @@ jobs:
               private lateinit var reloadBtn: Button
               private lateinit var tabsBtn: Button
               private lateinit var menuBtn: Button
+              private lateinit var homeNavBtn: Button
+              private lateinit var bookmarkNavBtn: Button
+              private lateinit var searchNavBtn: Button
               private lateinit var findBar: LinearLayout
               private lateinit var findInput: EditText
               private lateinit var securityIcon: ImageView
@@ -416,6 +420,9 @@ jobs:
                   reloadBtn = findViewById(R.id.reloadBtn)
                   tabsBtn = findViewById(R.id.tabsBtn)
                   menuBtn = findViewById(R.id.menuBtn)
+                  homeNavBtn = findViewById(R.id.homeNavBtn)
+                  bookmarkNavBtn = findViewById(R.id.bookmarkNavBtn)
+                  searchNavBtn = findViewById(R.id.searchNavBtn)
                   findBar = findViewById(R.id.findBar)
                   findInput = findViewById(R.id.findInput)
                   securityIcon = findViewById(R.id.securityIcon)
@@ -474,6 +481,13 @@ jobs:
                   }
                   findViewById<Button>(R.id.tabCloseAllBtn).setOnClickListener { confirmCloseAll() }
                   menuBtn.setOnClickListener { showMenu() }
+                  homeNavBtn.setOnClickListener { goHome() }
+                  bookmarkNavBtn.setOnClickListener { toggleCurrentBookmark() }
+                  bookmarkNavBtn.setOnLongClickListener {
+                      showBookmarks()
+                      true
+                  }
+                  searchNavBtn.setOnClickListener { focusAddressBar() }
 
                   // Omnibox: clear button appears while typing
                   urlBar.addTextChangedListener(object : TextWatcher {
@@ -547,6 +561,7 @@ jobs:
                   forwardBtn.isEnabled = tab.canGoForward
                   progress.visibility = if (tab.loading) View.VISIBLE else View.GONE
                   updateSecurityIcon(tab.url)
+                  updateBookmarkButton()
                   if (tab.url.isBlank()) showHomePanel() else showPage()
               }
 
@@ -594,6 +609,7 @@ jobs:
                           if (tab === current) {
                               urlBar.setText(tab.url)
                               updateSecurityIcon(tab.url)
+                  updateBookmarkButton()
                               if (tab.url.isNotBlank()) showPage()
                           }
                       }
@@ -1683,6 +1699,49 @@ jobs:
                   }
               }
 
+              // ---------- Bottom navigation ----------
+
+              /** Returns the current tab to the start page without closing it. */
+              private fun goHome() {
+                  current.url = ""
+                  urlBar.setText("")
+                  updateSecurityIcon("")
+                  updateBookmarkButton()
+                  showHomePanel()
+              }
+
+              /** Saves the current page as a bookmark, or removes it if it is already saved. */
+              private fun toggleCurrentBookmark() {
+                  val tab = current
+                  if (tab.url.isBlank()) {
+                      toast("Open a page to bookmark it")
+                      return
+                  }
+                  if (store.isBookmarked(tab.url)) {
+                      store.removeBookmark(tab.url)
+                      toast("Bookmark removed")
+                  } else {
+                      store.addBookmark(tab.title, tab.url)
+                      toast("Page bookmarked")
+                  }
+                  updateBookmarkButton()
+              }
+
+              /** Turns the bookmark icon green when the current page is saved. */
+              private fun updateBookmarkButton() {
+                  val saved = current.url.isNotBlank() && store.isBookmarked(current.url)
+                  bookmarkNavBtn.compoundDrawableTintList =
+                      ColorStateList.valueOf(getColor(if (saved) R.color.leaf_primary else R.color.leaf_on_surface))
+                  bookmarkNavBtn.contentDescription = if (saved) "Remove bookmark" else "Bookmark this page"
+              }
+
+              /** Puts the cursor in the address field and opens the keyboard. */
+              private fun focusAddressBar() {
+                  urlBar.requestFocus()
+                  urlBar.selectAll()
+                  getSystemService(InputMethodManager::class.java)?.showSoftInput(urlBar, 0)
+              }
+
               // ---------- Helpers ----------
 
               private fun toEntry(saved: BrowserStore.SavedLogin): Autocomplete.LoginEntry =
@@ -1894,6 +1953,39 @@ jobs:
           </vector>
           MINIBROWSER_EOF
 
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_home.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_bookmark.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M17,3H7c-1.1,0 -1.99,0.9 -1.99,2L5,21l7,-3 7,3V5c0,-1.1 -0.9,-2 -2,-2z" />
+          </vector>
+          MINIBROWSER_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_search.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000"
+                  android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
+          </vector>
+          MINIBROWSER_EOF
+
           mkdir -p "app/src/main/res/layout"
           cat > "app/src/main/res/layout/activity_main.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -1915,6 +2007,35 @@ jobs:
                   android:paddingTop="@dimen/spacing_sm"
                   android:paddingBottom="@dimen/spacing_sm"
                   android:gravity="center_vertical">
+          <Button
+              android:id="@+id/backBtn"
+              android:layout_width="@dimen/touch_target"
+              android:layout_height="@dimen/touch_target"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_back"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="Back"
+              android:enabled="false"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
+
+          <Button
+              android:id="@+id/forwardBtn"
+              android:layout_width="@dimen/touch_target"
+              android:layout_height="@dimen/touch_target"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_forward"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="Forward"
+              android:enabled="false"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
 
                   <LinearLayout
                       android:layout_width="0dp"
@@ -2235,86 +2356,100 @@ jobs:
                   </ScrollView>
               </FrameLayout>
 
-              <!-- Bottom navigation -->
-              <LinearLayout
-                  android:id="@+id/bottomBar"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
-                  android:orientation="horizontal"
-                  android:background="@drawable/bg_bottom_bar"
-                  android:elevation="8dp"
-                  android:paddingStart="@dimen/spacing_sm"
-                  android:paddingEnd="@dimen/spacing_sm"
-                  android:paddingTop="@dimen/spacing_xs"
-                  android:paddingBottom="@dimen/spacing_md"
-                  android:gravity="center_vertical">
+                        <!-- Bottom navigation: Home, Bookmarks, Search, Tabs, More -->
+          <LinearLayout
+              android:id="@+id/bottomBar"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:orientation="horizontal"
+              android:background="@drawable/bg_bottom_bar"
+              android:elevation="8dp"
+              android:paddingStart="@dimen/spacing_sm"
+              android:paddingEnd="@dimen/spacing_sm"
+              android:paddingTop="@dimen/spacing_xs"
+              android:paddingBottom="@dimen/spacing_md"
+              android:gravity="center_vertical">
 
-                  <Button
-                      android:id="@+id/backBtn"
-                      android:layout_width="0dp"
-                      android:layout_height="@dimen/touch_target"
-                      android:layout_weight="1"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_back"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Back"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
-                      android:enabled="false"
-                      android:stateListAnimator="@null" />
+          <Button
+              android:id="@+id/homeNavBtn"
+              android:layout_width="0dp"
+              android:layout_height="@dimen/touch_target"
+              android:layout_weight="1"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_home"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="Home"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
 
-                  <Button
-                      android:id="@+id/forwardBtn"
-                      android:layout_width="0dp"
-                      android:layout_height="@dimen/touch_target"
-                      android:layout_weight="1"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_forward"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Forward"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
-                      android:enabled="false"
-                      android:stateListAnimator="@null" />
+          <Button
+              android:id="@+id/bookmarkNavBtn"
+              android:layout_width="0dp"
+              android:layout_height="@dimen/touch_target"
+              android:layout_weight="1"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_bookmark"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="Bookmark this page"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
 
-                  <Button
-                      android:id="@+id/tabsBtn"
-                      android:layout_width="0dp"
-                      android:layout_height="40dp"
-                      android:layout_weight="1"
-                      android:layout_marginStart="@dimen/spacing_md"
-                      android:layout_marginEnd="@dimen/spacing_md"
-                      android:background="@drawable/bg_tab_count"
-                      android:contentDescription="Open tabs"
-                      android:textColor="@color/leaf_on_surface"
-                      android:textStyle="bold"
-                      android:textSize="14sp"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text="1"
-                      android:stateListAnimator="@null" />
+          <Button
+              android:id="@+id/searchNavBtn"
+              android:layout_width="0dp"
+              android:layout_height="@dimen/touch_target"
+              android:layout_weight="1"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_search"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="Search"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
 
-                  <Button
-                      android:id="@+id/menuBtn"
-                      android:layout_width="0dp"
-                      android:layout_height="@dimen/touch_target"
-                      android:layout_weight="1"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_more"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Menu"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
-                      android:stateListAnimator="@null" />
-              </LinearLayout>
+          <Button
+              android:id="@+id/tabsBtn"
+              android:layout_width="0dp"
+              android:layout_height="40dp"
+              android:layout_weight="1"
+              android:layout_marginStart="@dimen/spacing_xs"
+              android:layout_marginEnd="@dimen/spacing_xs"
+              android:background="@drawable/bg_tab_count"
+              android:contentDescription="Open tabs"
+              android:textColor="@color/leaf_on_surface"
+              android:textStyle="bold"
+              android:textSize="14sp"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text="1"
+              android:stateListAnimator="@null" />
+
+          <Button
+              android:id="@+id/menuBtn"
+              android:layout_width="0dp"
+              android:layout_height="@dimen/touch_target"
+              android:layout_weight="1"
+              android:background="?android:attr/selectableItemBackgroundBorderless"
+              android:drawableTop="@drawable/ic_more"
+              android:drawableTint="@color/icon_tint"
+              android:contentDescription="More"
+              android:minWidth="0dp"
+              android:minHeight="0dp"
+              android:padding="0dp"
+              android:text=""
+              android:stateListAnimator="@null" />
           </LinearLayout>
+          </LinearLayout>
+
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/values-night"

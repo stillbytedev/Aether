@@ -39,7 +39,7 @@ jobs:
           val geckoVersion = "162.0.+"
 
           android {
-              namespace = "com.example.minibrowser"
+              namespace = "com.aegisleaf.browser"
               compileSdk {
                   version = release(37) {
                       minorApiLevel = 2
@@ -47,7 +47,7 @@ jobs:
               }
 
               defaultConfig {
-                  applicationId = "com.example.minibrowser"
+                  applicationId = "com.aegisleaf.browser"
                   minSdk = 26
                   targetSdk = 37
                   versionCode = 1
@@ -93,7 +93,7 @@ jobs:
               <application
                   android:label="@string/app_name"
                   android:supportsRtl="true"
-                  android:theme="@style/Theme.Leafshield">
+                  android:theme="@style/Theme.AegisLeaf">
 
                   <activity
                       android:name=".MainActivity"
@@ -115,9 +115,9 @@ jobs:
           </manifest>
           MINIBROWSER_EOF
 
-          mkdir -p "app/src/main/java/com/example/minibrowser"
-          cat > "app/src/main/java/com/example/minibrowser/BrowserStore.kt" << 'MINIBROWSER_EOF'
-          package com.example.minibrowser
+          mkdir -p "app/src/main/java/com/aegisleaf/browser"
+          cat > "app/src/main/java/com/aegisleaf/browser/BrowserStore.kt" << 'MINIBROWSER_EOF'
+          package com.aegisleaf.browser
 
           import android.content.Context
           import org.mozilla.geckoview.ContentBlocking
@@ -170,10 +170,6 @@ jobs:
               var webTheme: Int
                   get() = prefs.getInt("web_theme", 0)
                   set(value) { prefs.edit().putInt("web_theme", value).apply() }
-
-              var adBlockRequested: Boolean
-                  get() = prefs.getBoolean("adblock_requested", false)
-                  set(value) { prefs.edit().putBoolean("adblock_requested", value).apply() }
 
               fun searchUrl(query: String): String =
                   ENGINE_URLS[searchEngine] + URLEncoder.encode(query, "UTF-8")
@@ -297,9 +293,9 @@ jobs:
           }
           MINIBROWSER_EOF
 
-          mkdir -p "app/src/main/java/com/example/minibrowser"
-          cat > "app/src/main/java/com/example/minibrowser/MainActivity.kt" << 'MINIBROWSER_EOF'
-          package com.example.minibrowser
+          mkdir -p "app/src/main/java/com/aegisleaf/browser"
+          cat > "app/src/main/java/com/aegisleaf/browser/MainActivity.kt" << 'MINIBROWSER_EOF'
+          package com.aegisleaf.browser
 
           import android.app.Activity
           import android.app.AlertDialog
@@ -346,8 +342,6 @@ jobs:
 
               companion object {
                   private const val HOME = "https://duckduckgo.com/"
-                  private const val AD_BLOCKER_URL =
-                      "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
 
                   // GeckoRuntime is heavy and should exist once per process.
                   private var runtime: GeckoRuntime? = null
@@ -443,7 +437,6 @@ jobs:
                   rt.setAutocompleteStorageDelegate(loginStorage)
                   applyWebTheme()
                   applyTrackerBlocking()
-                  installAdBlockerOnce()
 
                   urlBar.setOnEditorActionListener { _, actionId, _ ->
                       if (actionId == EditorInfo.IME_ACTION_GO) {
@@ -754,13 +747,12 @@ jobs:
                       (if (store.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark") to { toggleBookmark() },
                       "History" to { showHistory() },
                       "Saved passwords" to { showSavedPasswords() },
-                      "LeafShield dashboard" to { showDashboard() },
+                      "Aegis Leaf dashboard" to { showDashboard() },
                       "Settings" to { showSettings() },
                       "Share page" to { sharePage() },
                       (if (tab.desktop) "Use mobile site" else "Use desktop site") to { toggleDesktop() },
                       (if (isWebDark()) "Dark web pages: on" else "Dark web pages: off") to { toggleDarkMode() },
                       (if (store.blockTrackers) "Tracker blocking: on" else "Tracker blocking: off") to { toggleTrackers() },
-                      "Install ad blocker" to { installAdBlocker() },
                       "Search engine: ${BrowserStore.ENGINE_NAMES[store.searchEngine]}" to { showSearchEngines() },
                       "Close tab" to { closeTab(current) }
                   )
@@ -903,17 +895,6 @@ jobs:
                   runtime?.settings?.contentBlocking?.setEnhancedTrackingProtectionLevel(level)
               }
 
-              /** Installs uBlock Origin once; it stays installed across restarts. */
-              private fun installAdBlockerOnce() {
-                  if (!store.adBlockRequested) installAdBlocker()
-              }
-
-              private fun installAdBlocker() {
-                  store.adBlockRequested = true
-                  runtime?.webExtensionController?.install(AD_BLOCKER_URL, null)
-                  toast("Installing ad blocker (uBlock Origin)...")
-              }
-
               private fun showSearchEngines() {
                   AlertDialog.Builder(this)
                       .setTitle("Search engine")
@@ -983,7 +964,7 @@ jobs:
               private fun renderHome() {
                   homeContainer.removeAllViews()
 
-                  addText("Leafshield", 30f, R.color.leaf_on_surface, bold = true, topMarginDp = 8)
+                  addText("Aegis Leaf", 30f, R.color.leaf_on_surface, bold = true, topMarginDp = 8)
                   addText("Private by default. Fast by design.", 14f, R.color.leaf_muted, topMarginDp = 2)
 
                   addSection("Shortcuts")
@@ -1003,7 +984,6 @@ jobs:
                   addCard { card ->
                       card.setOnClickListener { showDashboard() }
                       addStatusRow(card, "Tracker blocking", if (store.blockTrackers) "On" else "Off", store.blockTrackers)
-                      addStatusRow(card, "Ad blocker", if (store.adBlockRequested) "Installed" else "Not installed", store.adBlockRequested)
                       val privateCount = tabs.count { it.isPrivate }
                       addStatusRow(card, "Private tabs open", privateCount.toString(), privateCount > 0)
                   }
@@ -1282,7 +1262,7 @@ jobs:
                   renderTabSwitcher()
               }
 
-              // ---------- LeafShield dashboard ----------
+              // ---------- Aegis Leaf dashboard ----------
 
               private fun showDashboard() {
                   renderDashboard()
@@ -1307,7 +1287,7 @@ jobs:
                   }
                   header.addView(
                       TextView(this).apply {
-                          text = "LeafShield"
+                          text = "Aegis Leaf"
                           textSize = 24f
                           setTypeface(null, Typeface.BOLD)
                           setTextColor(getColor(R.color.leaf_on_surface))
@@ -1336,8 +1316,6 @@ jobs:
                           if (on) R.color.leaf_primary else R.color.leaf_muted, bold = true)
                       addDashText(card, "Tracker blocking: ${if (on) "Default" else "Off"}", 14f,
                           R.color.leaf_on_surface, topDp = 8)
-                      addDashText(card, "Ad blocker: ${if (store.adBlockRequested) "Installed" else "Not installed"}", 14f,
-                          R.color.leaf_on_surface, topDp = 4)
                       addDashText(card, "Private tabs are not saved to history or bookmarks.", 12f,
                           R.color.leaf_muted, topDp = 8)
                   }
@@ -1366,7 +1344,6 @@ jobs:
                   addDashCard { card ->
                       addInfoRow(card, "Engine", "GeckoView 162")
                       addInfoRow(card, "Runtime", if (runtime != null) "Running" else "Not started")
-                      addInfoRow(card, "Ad blocker extension", if (store.adBlockRequested) "Requested" else "Not requested")
                   }
               }
 
@@ -1540,9 +1517,6 @@ jobs:
                               store.blockTrackers = it
                               applyTrackerBlocking()
                           }, null)
-                      settingsRow(card, "Ad blocker",
-                          if (store.adBlockRequested) "Requested. Tap to reinstall if it's missing." else "Not requested. Tap to install.",
-                          null) { installAdBlocker() }
                       settingsRow(card, "Saved passwords", "${store.logins().size} saved", null) { showSavedPasswords() }
                   }
 
@@ -2220,7 +2194,7 @@ jobs:
                       </LinearLayout>
                   </LinearLayout>
 
-                  <!-- LeafShield dashboard overlay: real protection status and statistics -->
+                  <!-- Aegis Leaf dashboard overlay: real protection status and statistics -->
                   <ScrollView
                       android:id="@+id/dashboardScroll"
                       android:layout_width="match_parent"
@@ -2364,7 +2338,7 @@ jobs:
           cat > "app/src/main/res/values-night/themes.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <style name="Theme.Leafshield" parent="android:Theme.Material.NoActionBar">
+              <style name="Theme.AegisLeaf" parent="android:Theme.Material.NoActionBar">
                   <item name="android:colorPrimary">@color/leaf_primary</item>
                   <item name="android:colorAccent">@color/leaf_primary</item>
                   <item name="android:windowBackground">@color/leaf_bg</item>
@@ -2413,7 +2387,7 @@ jobs:
           cat > "app/src/main/res/values/strings.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Leafshield</string>
+              <string name="app_name">Aegis Leaf</string>
           </resources>
           MINIBROWSER_EOF
 
@@ -2421,7 +2395,7 @@ jobs:
           cat > "app/src/main/res/values/themes.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <style name="Theme.Leafshield" parent="android:Theme.Material.Light.NoActionBar">
+              <style name="Theme.AegisLeaf" parent="android:Theme.Material.Light.NoActionBar">
                   <item name="android:colorPrimary">@color/leaf_primary</item>
                   <item name="android:colorAccent">@color/leaf_primary</item>
                   <item name="android:windowBackground">@color/leaf_bg</item>
@@ -2442,7 +2416,7 @@ jobs:
 
           mkdir -p "docs"
           cat > "docs/DESIGN.md" << 'MINIBROWSER_EOF'
-          # Leafshield: Verdant Glass design
+          # Aegis Leaf: Verdant Glass design
 
           ## Principles
           - **Calm, not loud.** Neutral surfaces; green is used only for the protection signal and the progress bar.
@@ -2502,7 +2476,7 @@ jobs:
                   maven { url = uri("https://maven.mozilla.org/maven2/") }
               }
           }
-          rootProject.name = "MiniBrowser"
+          rootProject.name = "AegisLeaf"
           include(":app")
           MINIBROWSER_EOF
 
@@ -2552,7 +2526,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: MiniBrowser-debug
+          name: AegisLeaf-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14

@@ -33,11 +33,13 @@ jobs:
           }
 
           // GeckoView release channel, Firefox 162 line (released 2026-12-08).
-          // "162.0.+" resolves to the newest 162.0.x build. Pin an exact version for reproducible builds.
+          // "162.0.+" resolves to the newest 162.0.x build on
+          // https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/
+          // For fully reproducible builds, replace with an exact version such as "162.0.2026xxxxxxxxxx".
           val geckoVersion = "162.0.+"
 
           android {
-              namespace = "com.ghostleaf.browser"
+              namespace = "com.example.minibrowser"
               compileSdk {
                   version = release(37) {
                       minorApiLevel = 2
@@ -45,18 +47,18 @@ jobs:
               }
 
               defaultConfig {
-                  applicationId = "com.ghostleaf.browser"
-                  minSdk = 33
+                  applicationId = "com.example.minibrowser"
+                  minSdk = 26
                   targetSdk = 37
                   versionCode = 1
-                  versionName = "0.1.0"
-
+                  versionName = "1.0"
                   ndk {
                       abiFilters += listOf("arm64-v8a")
                   }
               }
 
               compileOptions {
+                  // GeckoView requires Java 17 APIs
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
@@ -64,10 +66,10 @@ jobs:
 
           dependencies {
               implementation("org.mozilla.geckoview:geckoview:$geckoVersion")
-              implementation(project(":leafshield"))
           }
 
           // Keep Kotlin stdlib on the version the built-in Kotlin compiler (2.2.0) expects.
+          // A transitive dependency was pulling kotlin-stdlib 2.4.x and breaking compilation.
           configurations.all {
               resolutionStrategy.eachDependency {
                   if (requested.group == "org.jetbrains.kotlin" && requested.name.startsWith("kotlin-stdlib")) {
@@ -83,11 +85,15 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
+              <!-- Needed to save downloads to the Downloads folder on Android 8 and 9 only -->
+              <uses-permission
+                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
 
               <application
                   android:label="@string/app_name"
                   android:supportsRtl="true"
-                  android:theme="@style/Theme.GhostLeaf">
+                  android:theme="@style/Theme.Leafshield">
 
                   <activity
                       android:name=".MainActivity"
@@ -109,9 +115,9 @@ jobs:
           </manifest>
           MINIBROWSER_EOF
 
-          mkdir -p "app/src/main/java/com/ghostleaf/browser"
-          cat > "app/src/main/java/com/ghostleaf/browser/BrowserStore.kt" << 'MINIBROWSER_EOF'
-          package com.ghostleaf.browser
+          mkdir -p "app/src/main/java/com/example/minibrowser"
+          cat > "app/src/main/java/com/example/minibrowser/BrowserStore.kt" << 'MINIBROWSER_EOF'
+          package com.example.minibrowser
 
           import android.content.Context
           import org.mozilla.geckoview.ContentBlocking
@@ -160,19 +166,14 @@ jobs:
                   get() = prefs.getBoolean("dark", false)
                   set(value) { prefs.edit().putBoolean("dark", value).apply() }
 
-              var appLock: Boolean
-                  get() = prefs.getBoolean("app_lock", true)
-                  set(value) { prefs.edit().putBoolean("app_lock", value).apply() }
-
-              /** Seconds in the background before GhostLeaf locks again. 0 means immediately. */
-              var lockTimeoutSec: Int
-                  get() = prefs.getInt("lock_timeout", 0)
-                  set(value) { prefs.edit().putInt("lock_timeout", value).apply() }
-
               /** 0 = follow system, 1 = light, 2 = dark. Applies to web pages. */
               var webTheme: Int
                   get() = prefs.getInt("web_theme", 0)
                   set(value) { prefs.edit().putInt("web_theme", value).apply() }
+
+              var adBlockRequested: Boolean
+                  get() = prefs.getBoolean("adblock_requested", false)
+                  set(value) { prefs.edit().putBoolean("adblock_requested", value).apply() }
 
               fun searchUrl(query: String): String =
                   ENGINE_URLS[searchEngine] + URLEncoder.encode(query, "UTF-8")
@@ -296,23 +297,14 @@ jobs:
           }
           MINIBROWSER_EOF
 
-          mkdir -p "app/src/main/java/com/ghostleaf/browser"
-          cat > "app/src/main/java/com/ghostleaf/browser/MainActivity.kt" << 'MINIBROWSER_EOF'
-          package com.ghostleaf.browser
+          mkdir -p "app/src/main/java/com/example/minibrowser"
+          cat > "app/src/main/java/com/example/minibrowser/MainActivity.kt" << 'MINIBROWSER_EOF'
+          package com.example.minibrowser
 
           import android.app.Activity
           import android.app.AlertDialog
           import android.app.DownloadManager
           import android.Manifest
-          import android.hardware.biometrics.BiometricManager
-          import android.hardware.biometrics.BiometricPrompt
-          import android.os.CancellationSignal
-          import android.os.SystemClock
-          import android.view.WindowManager
-          import android.view.inputmethod.InputMethodManager
-          import com.ghostleaf.shield.LookalikeDetector
-          import android.animation.ValueAnimator
-          import android.view.HapticFeedbackConstants
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.res.Configuration
@@ -354,6 +346,8 @@ jobs:
 
               companion object {
                   private const val HOME = "https://duckduckgo.com/"
+                  private const val AD_BLOCKER_URL =
+                      "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
 
                   // GeckoRuntime is heavy and should exist once per process.
                   private var runtime: GeckoRuntime? = null
@@ -392,12 +386,6 @@ jobs:
               private lateinit var dashboardContainer: LinearLayout
               private lateinit var settingsScroll: ScrollView
               private lateinit var settingsContainer: LinearLayout
-              private lateinit var lockOverlay: View
-              private lateinit var homeNavBtn: Button
-              private lateinit var bookmarksNavBtn: Button
-              private lateinit var searchNavBtn: Button
-              private val recentlyClosed = mutableListOf<Tab>()
-              private var backgroundedAt = 0L
 
               private val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
               private val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -447,13 +435,6 @@ jobs:
                   dashboardContainer = findViewById(R.id.dashboardContainer)
                   settingsScroll = findViewById(R.id.settingsScroll)
                   settingsContainer = findViewById(R.id.settingsContainer)
-                  lockOverlay = findViewById(R.id.lockOverlay)
-                  homeNavBtn = findViewById(R.id.homeNavBtn)
-                  bookmarksNavBtn = findViewById(R.id.bookmarksNavBtn)
-                  searchNavBtn = findViewById(R.id.searchNavBtn)
-                  // Keep screenshots and recent-app previews from showing browsing content
-                  window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                  applyResponsiveLayout()
 
                   if (runtime == null) {
                       runtime = GeckoRuntime.create(applicationContext)
@@ -462,6 +443,7 @@ jobs:
                   rt.setAutocompleteStorageDelegate(loginStorage)
                   applyWebTheme()
                   applyTrackerBlocking()
+                  installAdBlockerOnce()
 
                   urlBar.setOnEditorActionListener { _, actionId, _ ->
                       if (actionId == EditorInfo.IME_ACTION_GO) {
@@ -484,22 +466,10 @@ jobs:
                       }
                   }
 
-                  backBtn.setOnClickListener {
-                      haptic(it)
-                      current.session.goBack()
-                  }
-                  forwardBtn.setOnClickListener {
-                      haptic(it)
-                      current.session.goForward()
-                  }
-                  reloadBtn.setOnClickListener {
-                      haptic(it)
-                      current.session.reload()
-                  }
-                  tabsBtn.setOnClickListener {
-                      haptic(it)
-                      showTabSwitcher()
-                  }
+                  backBtn.setOnClickListener { current.session.goBack() }
+                  forwardBtn.setOnClickListener { current.session.goForward() }
+                  reloadBtn.setOnClickListener { current.session.reload() }
+                  tabsBtn.setOnClickListener { showTabSwitcher() }
                   findViewById<Button>(R.id.tabSwitcherDone).setOnClickListener { hideTabSwitcher() }
                   findViewById<Button>(R.id.tabNewBtn).setOnClickListener {
                       createTab(null, isPrivate = false, select = true)
@@ -510,23 +480,7 @@ jobs:
                       hideTabSwitcher()
                   }
                   findViewById<Button>(R.id.tabCloseAllBtn).setOnClickListener { confirmCloseAll() }
-                  menuBtn.setOnClickListener {
-                      haptic(it)
-                      showMenu()
-                  }
-                  homeNavBtn.setOnClickListener {
-                      haptic(it)
-                      goHome()
-                  }
-                  bookmarksNavBtn.setOnClickListener {
-                      haptic(it)
-                      showBookmarks()
-                  }
-                  searchNavBtn.setOnClickListener {
-                      haptic(it)
-                      focusAddressBar()
-                  }
-                  findViewById<Button>(R.id.unlockBtn).setOnClickListener { authenticate() }
+                  menuBtn.setOnClickListener { showMenu() }
 
                   // Omnibox: clear button appears while typing
                   urlBar.addTextChangedListener(object : TextWatcher {
@@ -542,18 +496,6 @@ jobs:
                   }
 
                   createTab(intent?.dataString, isPrivate = false, select = true)
-                  if (store.appLock) lock()
-              }
-
-              override fun onStop() {
-                  backgroundedAt = SystemClock.elapsedRealtime()
-                  super.onStop()
-              }
-
-              override fun onStart() {
-                  super.onStart()
-                  val away = if (backgroundedAt == 0L) 0L else SystemClock.elapsedRealtime() - backgroundedAt
-                  if (store.appLock && backgroundedAt != 0L && away >= store.lockTimeoutSec * 1000L) lock()
               }
 
               override fun onBackPressed() {
@@ -617,10 +559,6 @@ jobs:
 
               private fun closeTab(tab: Tab) {
                   val index = tabs.indexOf(tab)
-                  if (tab.url.isNotBlank()) {
-                      recentlyClosed.add(0, tab)
-                      if (recentlyClosed.size > 10) recentlyClosed.removeAt(recentlyClosed.size - 1)
-                  }
                   tabs.remove(tab)
                   tab.session.close()
 
@@ -816,16 +754,14 @@ jobs:
                       (if (store.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark") to { toggleBookmark() },
                       "History" to { showHistory() },
                       "Saved passwords" to { showSavedPasswords() },
+                      "LeafShield dashboard" to { showDashboard() },
+                      "Settings" to { showSettings() },
                       "Share page" to { sharePage() },
                       (if (tab.desktop) "Use mobile site" else "Use desktop site") to { toggleDesktop() },
                       (if (isWebDark()) "Dark web pages: on" else "Dark web pages: off") to { toggleDarkMode() },
                       (if (store.blockTrackers) "Tracker blocking: on" else "Tracker blocking: off") to { toggleTrackers() },
+                      "Install ad blocker" to { installAdBlocker() },
                       "Search engine: ${BrowserStore.ENGINE_NAMES[store.searchEngine]}" to { showSearchEngines() },
-                      "Reopen closed tab" to { reopenClosedTab() },
-                      "Security dashboard" to { showDashboard() },
-                      "Settings" to { showSettings() },
-                      "Back" to { if (current.canGoBack) current.session.goBack() },
-                      "Forward" to { if (current.canGoForward) current.session.goForward() },
                       "Close tab" to { closeTab(current) }
                   )
 
@@ -950,7 +886,6 @@ jobs:
               override fun onConfigurationChanged(newConfig: Configuration) {
                   super.onConfigurationChanged(newConfig)
                   applyWebTheme()
-                  applyResponsiveLayout()
               }
 
               private fun toggleTrackers() {
@@ -968,6 +903,17 @@ jobs:
                   runtime?.settings?.contentBlocking?.setEnhancedTrackingProtectionLevel(level)
               }
 
+              /** Installs uBlock Origin once; it stays installed across restarts. */
+              private fun installAdBlockerOnce() {
+                  if (!store.adBlockRequested) installAdBlocker()
+              }
+
+              private fun installAdBlocker() {
+                  store.adBlockRequested = true
+                  runtime?.webExtensionController?.install(AD_BLOCKER_URL, null)
+                  toast("Installing ad blocker (uBlock Origin)...")
+              }
+
               private fun showSearchEngines() {
                   AlertDialog.Builder(this)
                       .setTitle("Search engine")
@@ -981,7 +927,7 @@ jobs:
               // ---------- Find in page ----------
 
               private fun openFindBar() {
-                  fadeIn(findBar)
+                  findBar.visibility = View.VISIBLE
                   findInput.requestFocus()
               }
 
@@ -1037,8 +983,8 @@ jobs:
               private fun renderHome() {
                   homeContainer.removeAllViews()
 
-                  addText("GhostLeaf", 30f, R.color.leaf_on_surface, bold = true, topMarginDp = 8)
-                  addText("Your private web", 14f, R.color.leaf_muted, topMarginDp = 2)
+                  addText("Leafshield", 30f, R.color.leaf_on_surface, bold = true, topMarginDp = 8)
+                  addText("Private by default. Fast by design.", 14f, R.color.leaf_muted, topMarginDp = 2)
 
                   addSection("Shortcuts")
                   val bookmarks = store.bookmarks().map { (it.title.ifBlank { it.url }) to it.url }
@@ -1057,6 +1003,7 @@ jobs:
                   addCard { card ->
                       card.setOnClickListener { showDashboard() }
                       addStatusRow(card, "Tracker blocking", if (store.blockTrackers) "On" else "Off", store.blockTrackers)
+                      addStatusRow(card, "Ad blocker", if (store.adBlockRequested) "Installed" else "Not installed", store.adBlockRequested)
                       val privateCount = tabs.count { it.isPrivate }
                       addStatusRow(card, "Private tabs open", privateCount.toString(), privateCount > 0)
                   }
@@ -1083,9 +1030,7 @@ jobs:
               }
 
               private fun addSection(title: String) {
-                  addText(title.uppercase(), 12f, R.color.leaf_muted, bold = true, topMarginDp = 24).also {
-                      if (Build.VERSION.SDK_INT >= 28) it.isAccessibilityHeading = true
-                  }
+                  addText(title.uppercase(), 12f, R.color.leaf_muted, bold = true, topMarginDp = 24)
               }
 
               private fun addShortcutRow(items: List<Pair<String, String>>) {
@@ -1130,7 +1075,6 @@ jobs:
                       LinearLayout.LayoutParams(dp(72), wrapContent).apply { topMargin = dp(6) }
                   )
                   tile.layoutParams = LinearLayout.LayoutParams(0, wrapContent, 1f)
-                  tile.contentDescription = "Open $label"
                   return tile
               }
 
@@ -1206,7 +1150,7 @@ jobs:
                   renderTabSwitcher()
                   homeScroll.visibility = View.GONE
                   geckoView.visibility = View.INVISIBLE
-                  fadeIn(tabSwitcher)
+                  tabSwitcher.visibility = View.VISIBLE
               }
 
               private fun hideTabSwitcher() {
@@ -1320,8 +1264,6 @@ jobs:
                   card.layoutParams = LinearLayout.LayoutParams(0, wrapContent, 1f).apply {
                       setMargins(dp(6), dp(6), dp(6), dp(6))
                   }
-                  card.contentDescription = "${tab.title.ifBlank { "New tab" }}, " +
-                      if (tab.isPrivate) "private tab" else "tab"
                   return card
               }
 
@@ -1347,7 +1289,7 @@ jobs:
                   tabSwitcher.visibility = View.GONE
                   homeScroll.visibility = View.GONE
                   geckoView.visibility = View.INVISIBLE
-                  fadeIn(dashboardScroll)
+                  dashboardScroll.visibility = View.VISIBLE
               }
 
               private fun hideDashboard() {
@@ -1365,7 +1307,7 @@ jobs:
                   }
                   header.addView(
                       TextView(this).apply {
-                          text = "Security"
+                          text = "LeafShield"
                           textSize = 24f
                           setTypeface(null, Typeface.BOLD)
                           setTextColor(getColor(R.color.leaf_on_surface))
@@ -1394,6 +1336,8 @@ jobs:
                           if (on) R.color.leaf_primary else R.color.leaf_muted, bold = true)
                       addDashText(card, "Tracker blocking: ${if (on) "Default" else "Off"}", 14f,
                           R.color.leaf_on_surface, topDp = 8)
+                      addDashText(card, "Ad blocker: ${if (store.adBlockRequested) "Installed" else "Not installed"}", 14f,
+                          R.color.leaf_on_surface, topDp = 4)
                       addDashText(card, "Private tabs are not saved to history or bookmarks.", 12f,
                           R.color.leaf_muted, topDp = 8)
                   }
@@ -1422,6 +1366,7 @@ jobs:
                   addDashCard { card ->
                       addInfoRow(card, "Engine", "GeckoView 162")
                       addInfoRow(card, "Runtime", if (runtime != null) "Running" else "Not started")
+                      addInfoRow(card, "Ad blocker extension", if (store.adBlockRequested) "Requested" else "Not requested")
                   }
               }
 
@@ -1530,7 +1475,7 @@ jobs:
                   dashboardScroll.visibility = View.GONE
                   homeScroll.visibility = View.GONE
                   geckoView.visibility = View.INVISIBLE
-                  fadeIn(settingsScroll)
+                  settingsScroll.visibility = View.VISIBLE
               }
 
               private fun hideSettings() {
@@ -1595,13 +1540,9 @@ jobs:
                               store.blockTrackers = it
                               applyTrackerBlocking()
                           }, null)
-                      settingsRow(card, "App lock", "Unlock GhostLeaf with biometrics or your screen lock",
-                          settingsSwitch(store.appLock) { store.appLock = it }, null)
-                      settingsRow(card, "Lock after", "How long GhostLeaf can stay in the background",
-                          valueLabel(lockLabel())) {
-                          store.lockTimeoutSec = nextLockTimeout(store.lockTimeoutSec)
-                          renderSettings()
-                      }
+                      settingsRow(card, "Ad blocker",
+                          if (store.adBlockRequested) "Requested. Tap to reinstall if it's missing." else "Not requested. Tap to install.",
+                          null) { installAdBlocker() }
                       settingsRow(card, "Saved passwords", "${store.logins().size} saved", null) { showSavedPasswords() }
                   }
 
@@ -1750,125 +1691,22 @@ jobs:
                   )
               }
 
-              // ---------- Polish: motion, haptics and layout ----------
-
-              /** Fades a view in, or shows it instantly when the system asks for reduced motion. */
-              private fun fadeIn(view: View) {
-                  view.visibility = View.VISIBLE
-                  if (!ValueAnimator.areAnimatorsEnabled()) {
-                      view.alpha = 1f
-                      return
-                  }
-                  view.alpha = 0f
-                  view.animate().alpha(1f).setDuration(180).start()
-              }
-
-              private fun haptic(view: View) {
-                  view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-              }
-
-              /** Caps content width on tablets and wide landscape screens so it stays readable. */
-              private fun applyResponsiveLayout() {
-                  val density = resources.displayMetrics.density
-                  val widthDp = resources.configuration.screenWidthDp
-                  val maxContentDp = 640
-                  val sideDp = if (widthDp > maxContentDp) (widthDp - maxContentDp) / 2 else 16
-                  val side = (sideDp * density).toInt()
-                  listOf(homeContainer, dashboardContainer, settingsContainer, tabGrid).forEach { view ->
-                      view.setPaddingRelative(side, view.paddingTop, side, view.paddingBottom)
-                  }
-              }
-
-              // ---------- App lock ----------
-
-              private val authenticators =
-                  BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-              /** Shows the lock screen and asks for biometrics or the device credential. */
-              private fun lock() {
-                  if (!store.appLock) return
-                  val status = getSystemService(BiometricManager::class.java)?.canAuthenticate(authenticators)
-                  if (status != BiometricManager.BIOMETRIC_SUCCESS) {
-                      // No screen lock is set up on this device, so there is nothing to unlock with.
-                      lockOverlay.visibility = View.GONE
-                      return
-                  }
-                  lockOverlay.visibility = View.VISIBLE
-                  authenticate()
-              }
-
-              private fun authenticate() {
-                  val prompt = BiometricPrompt.Builder(this)
-                      .setTitle("Unlock GhostLeaf")
-                      .setAllowedAuthenticators(authenticators)
-                      .build()
-                  prompt.authenticate(
-                      CancellationSignal(),
-                      mainExecutor,
-                      object : BiometricPrompt.AuthenticationCallback() {
-                          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                              backgroundedAt = 0L
-                              lockOverlay.visibility = View.GONE
-                          }
-                      }
-                  )
-              }
-
-              private fun lockLabel(): String = when (store.lockTimeoutSec) {
-                  0 -> "Immediately"
-                  30 -> "30 seconds"
-                  60 -> "1 minute"
-                  300 -> "5 minutes"
-                  else -> "${store.lockTimeoutSec} seconds"
-              }
-
-              private fun nextLockTimeout(current: Int): Int = when (current) {
-                  0 -> 30
-                  30 -> 60
-                  60 -> 300
-                  else -> 0
-              }
-
-              // ---------- Navigation helpers ----------
-
-              /** Returns the current tab to the start page without closing it. */
-              private fun goHome() {
-                  current.url = ""
-                  urlBar.setText("")
-                  updateSecurityIcon("")
-                  showHomePanel()
-              }
-
-              private fun focusAddressBar() {
-                  urlBar.requestFocus()
-                  urlBar.selectAll()
-                  getSystemService(InputMethodManager::class.java)?.showSoftInput(urlBar, 0)
-              }
-
-              private fun reopenClosedTab() {
-                  val tab = recentlyClosed.removeFirstOrNull()
-                  if (tab == null) {
-                      toast("No recently closed tabs")
-                      return
-                  }
-                  createTab(tab.url, isPrivate = tab.isPrivate, select = true)
-              }
-
               // ---------- Omnibox security indicator ----------
 
-              /** Padlock for HTTPS, open lock for HTTP, warning for suspicious domains, shield otherwise. */
+              /** Padlock for HTTPS, open lock for HTTP, shield for other pages. */
               private fun updateSecurityIcon(url: String) {
-                  val assessment = if (url.isBlank()) null else LookalikeDetector.assess(url)
-                  val warning = assessment?.takeIf { it.isSuspicious }
-                  val (icon, color, label) = when {
-                      warning != null -> Triple(R.drawable.ic_warning, R.color.leaf_warning, warning.description)
-                      url.startsWith("https://") -> Triple(R.drawable.ic_lock, R.color.leaf_primary, "Secure connection")
-                      url.startsWith("http://") -> Triple(R.drawable.ic_lock_open, R.color.leaf_muted, "Not secure")
-                      else -> Triple(R.drawable.ic_shield, R.color.leaf_primary, "Protection on")
+                  val (icon, color) = when {
+                      url.startsWith("https://") -> R.drawable.ic_lock to R.color.leaf_primary
+                      url.startsWith("http://") -> R.drawable.ic_lock_open to R.color.leaf_muted
+                      else -> R.drawable.ic_shield to R.color.leaf_primary
                   }
                   securityIcon.setImageResource(icon)
                   securityIcon.imageTintList = ColorStateList.valueOf(getColor(color))
-                  securityIcon.contentDescription = label
+                  securityIcon.contentDescription = when (icon) {
+                      R.drawable.ic_lock -> "Secure connection"
+                      R.drawable.ic_lock_open -> "Not secure"
+                      else -> "Protection on"
+                  }
               }
 
               // ---------- Helpers ----------
@@ -1995,16 +1833,6 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
-          cat > "app/src/main/res/drawable/bg_unlock.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <shape xmlns:android="http://schemas.android.com/apk/res/android"
-              android:shape="rectangle">
-              <solid android:color="@color/leaf_primary" />
-              <corners android:radius="24dp" />
-          </shape>
-          MINIBROWSER_EOF
-
-          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_back.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2012,17 +1840,6 @@ jobs:
               android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FF000000"
                   android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
-          </vector>
-          MINIBROWSER_EOF
-
-          mkdir -p "app/src/main/res/drawable"
-          cat > "app/src/main/res/drawable/ic_bookmark.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FF000000"
-                  android:pathData="M17,3H7c-1.1,0 -1.99,0.9 -1.99,2L5,21l7,-3 7,3V5c0,-1.1 -0.9,-2 -2,-2z" />
           </vector>
           MINIBROWSER_EOF
 
@@ -2045,17 +1862,6 @@ jobs:
               android:viewportWidth="24" android:viewportHeight="24">
               <path android:fillColor="#FF000000"
                   android:pathData="M12,4l-1.41,1.41L16.17,11H4v2h12.17l-5.58,5.59L12,20l8,-8z" />
-          </vector>
-          MINIBROWSER_EOF
-
-          mkdir -p "app/src/main/res/drawable"
-          cat > "app/src/main/res/drawable/ic_home.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FF000000"
-                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
           </vector>
           MINIBROWSER_EOF
 
@@ -2104,17 +1910,6 @@ jobs:
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/drawable"
-          cat > "app/src/main/res/drawable/ic_search.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FF000000"
-                  android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
-          </vector>
-          MINIBROWSER_EOF
-
-          mkdir -p "app/src/main/res/drawable"
           cat > "app/src/main/res/drawable/ic_shield.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2125,85 +1920,39 @@ jobs:
           </vector>
           MINIBROWSER_EOF
 
-          mkdir -p "app/src/main/res/drawable"
-          cat > "app/src/main/res/drawable/ic_warning.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FF000000"
-                  android:pathData="M1,21h22L12,2 1,21zM12,18h-2v-2h2v2zM12,14h-2v-4h2v4z" />
-          </vector>
-          MINIBROWSER_EOF
-
           mkdir -p "app/src/main/res/layout"
           cat > "app/src/main/res/layout/activity_main.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
               android:layout_height="match_parent"
+              android:orientation="vertical"
               android:background="@color/leaf_bg"
               android:fitsSystemWindows="true">
 
-              <LinearLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:orientation="vertical">
-
-              <!-- Top: back, forward and the omnibox -->
+              <!-- Top: omnibox -->
               <LinearLayout
                   android:id="@+id/toolbar"
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
                   android:orientation="horizontal"
-                  android:paddingStart="@dimen/spacing_sm"
+                  android:paddingStart="@dimen/spacing_md"
                   android:paddingEnd="@dimen/spacing_md"
                   android:paddingTop="@dimen/spacing_sm"
                   android:paddingBottom="@dimen/spacing_sm"
                   android:gravity="center_vertical">
 
-                  <Button
-                      android:id="@+id/backBtn"
-                      android:layout_width="@dimen/touch_target"
-                      android:layout_height="@dimen/touch_target"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_back"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Back"
-                      android:enabled="false"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
-                      android:stateListAnimator="@null" />
-
-                  <Button
-                      android:id="@+id/forwardBtn"
-                      android:layout_width="@dimen/touch_target"
-                      android:layout_height="@dimen/touch_target"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_forward"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Forward"
-                      android:enabled="false"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
-                      android:stateListAnimator="@null" />
-
                   <LinearLayout
                       android:layout_width="0dp"
                       android:layout_height="@dimen/omnibox_height"
                       android:layout_weight="1"
-                      android:layout_marginStart="@dimen/spacing_xs"
                       android:orientation="horizontal"
                       android:background="@drawable/bg_pill"
                       android:gravity="center_vertical"
-                      android:paddingStart="@dimen/spacing_md"
+                      android:paddingStart="@dimen/spacing_lg"
                       android:paddingEnd="@dimen/spacing_xs">
 
-                      <!-- Security state: padlock, open lock, warning or shield -->
+                      <!-- Security state: padlock for HTTPS, open lock for HTTP, shield otherwise -->
                       <ImageView
                           android:id="@+id/securityIcon"
                           android:layout_width="18dp"
@@ -2512,7 +2261,7 @@ jobs:
                   </ScrollView>
               </FrameLayout>
 
-              <!-- Bottom navigation: Home, Bookmarks, Search, Tabs, More -->
+              <!-- Bottom navigation -->
               <LinearLayout
                   android:id="@+id/bottomBar"
                   android:layout_width="match_parent"
@@ -2527,48 +2276,35 @@ jobs:
                   android:gravity="center_vertical">
 
                   <Button
-                      android:id="@+id/homeNavBtn"
+                      android:id="@+id/backBtn"
                       android:layout_width="0dp"
                       android:layout_height="@dimen/touch_target"
                       android:layout_weight="1"
                       android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_home"
+                      android:drawableTop="@drawable/ic_back"
                       android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Home"
+                      android:contentDescription="Back"
                       android:minWidth="0dp"
                       android:minHeight="0dp"
                       android:padding="0dp"
                       android:text=""
+                      android:enabled="false"
                       android:stateListAnimator="@null" />
 
                   <Button
-                      android:id="@+id/bookmarksNavBtn"
+                      android:id="@+id/forwardBtn"
                       android:layout_width="0dp"
                       android:layout_height="@dimen/touch_target"
                       android:layout_weight="1"
                       android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_bookmark"
+                      android:drawableTop="@drawable/ic_forward"
                       android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Bookmarks"
+                      android:contentDescription="Forward"
                       android:minWidth="0dp"
                       android:minHeight="0dp"
                       android:padding="0dp"
                       android:text=""
-                      android:stateListAnimator="@null" />
-
-                  <Button
-                      android:id="@+id/searchNavBtn"
-                      android:layout_width="0dp"
-                      android:layout_height="@dimen/touch_target"
-                      android:layout_weight="1"
-                      android:background="?android:attr/selectableItemBackgroundBorderless"
-                      android:drawableTop="@drawable/ic_search"
-                      android:drawableTint="@color/icon_tint"
-                      android:contentDescription="Search"
-                      android:minWidth="0dp"
-                      android:minHeight="0dp"
-                      android:padding="0dp"
-                      android:text=""
+                      android:enabled="false"
                       android:stateListAnimator="@null" />
 
                   <Button
@@ -2576,8 +2312,8 @@ jobs:
                       android:layout_width="0dp"
                       android:layout_height="40dp"
                       android:layout_weight="1"
-                      android:layout_marginStart="@dimen/spacing_xs"
-                      android:layout_marginEnd="@dimen/spacing_xs"
+                      android:layout_marginStart="@dimen/spacing_md"
+                      android:layout_marginEnd="@dimen/spacing_md"
                       android:background="@drawable/bg_tab_count"
                       android:contentDescription="Open tabs"
                       android:textColor="@color/leaf_on_surface"
@@ -2597,91 +2333,62 @@ jobs:
                       android:background="?android:attr/selectableItemBackgroundBorderless"
                       android:drawableTop="@drawable/ic_more"
                       android:drawableTint="@color/icon_tint"
-                      android:contentDescription="More"
+                      android:contentDescription="Menu"
                       android:minWidth="0dp"
                       android:minHeight="0dp"
                       android:padding="0dp"
                       android:text=""
                       android:stateListAnimator="@null" />
               </LinearLayout>
-              </LinearLayout>
+          </LinearLayout>
+          MINIBROWSER_EOF
 
-              <!-- Lock screen: covers everything until the user unlocks -->
-              <FrameLayout
-                  android:id="@+id/lockOverlay"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@color/leaf_bg"
-                  android:clickable="true"
-                  android:focusable="true"
-                  android:visibility="gone">
+          mkdir -p "app/src/main/res/values-night"
+          cat > "app/src/main/res/values-night/colors.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- Verdant Glass: dark palette -->
+              <color name="leaf_primary">#3DDC97</color>
+              <color name="leaf_bg">#0B1210</color>
+              <color name="leaf_surface">#131D1A</color>
+              <color name="leaf_surface_variant">#1C2A26</color>
+              <color name="leaf_on_surface">#E6F2EE</color>
+              <color name="leaf_muted">#8AA39B</color>
+              <color name="leaf_on_surface_disabled">#66E6F2EE</color>
+              <color name="leaf_private">#B9A6FF</color>
+              <color name="leaf_private_surface">#241C3D</color>
+          </resources>
+          MINIBROWSER_EOF
 
-                  <LinearLayout
-                      android:layout_width="match_parent"
-                      android:layout_height="match_parent"
-                      android:gravity="center"
-                      android:orientation="vertical"
-                      android:padding="@dimen/spacing_lg">
-
-                      <ImageView
-                          android:layout_width="56dp"
-                          android:layout_height="56dp"
-                          android:src="@drawable/ic_lock"
-                          android:tint="@color/leaf_primary"
-                          android:contentDescription="Locked" />
-
-                      <TextView
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="@dimen/spacing_lg"
-                          android:text="GhostLeaf is locked"
-                          android:textColor="@color/leaf_on_surface"
-                          android:textSize="22sp"
-                          android:textStyle="bold" />
-
-                      <TextView
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="@dimen/spacing_sm"
-                          android:text="Unlock with your fingerprint, face or screen lock."
-                          android:textColor="@color/leaf_muted"
-                          android:textSize="14sp" />
-
-                      <Button
-                          android:id="@+id/unlockBtn"
-                          android:layout_width="wrap_content"
-                          android:layout_height="@dimen/touch_target"
-                          android:layout_marginTop="@dimen/spacing_lg"
-                          android:background="@drawable/bg_unlock"
-                          android:paddingStart="@dimen/spacing_lg"
-                          android:paddingEnd="@dimen/spacing_lg"
-                          android:text="Unlock"
-                          android:textColor="@color/leaf_bg"
-                          android:textStyle="bold"
-                          android:minWidth="0dp"
-                          android:minHeight="0dp"
-                          android:stateListAnimator="@null" />
-                  </LinearLayout>
-              </FrameLayout>
-          </FrameLayout>
+          mkdir -p "app/src/main/res/values-night"
+          cat > "app/src/main/res/values-night/themes.xml" << 'MINIBROWSER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.Leafshield" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:colorPrimary">@color/leaf_primary</item>
+                  <item name="android:colorAccent">@color/leaf_primary</item>
+                  <item name="android:windowBackground">@color/leaf_bg</item>
+                  <item name="android:statusBarColor">@color/leaf_bg</item>
+                  <item name="android:navigationBarColor">@color/leaf_surface</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
           MINIBROWSER_EOF
 
           mkdir -p "app/src/main/res/values"
           cat > "app/src/main/res/values/colors.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <!-- GhostLeaf palette (dark by default) -->
-              <color name="leaf_bg">#0B0F10</color>
-              <color name="leaf_surface">#141A1C</color>
-              <color name="leaf_surface_variant">#1F2A2D</color>
-              <color name="leaf_primary">#5EEAD4</color>
-              <color name="leaf_on_surface">#F9FAFB</color>
-              <color name="leaf_muted">#9CA3AF</color>
-              <color name="leaf_on_surface_disabled">#669CA3AF</color>
-              <color name="leaf_private">#A78BFA</color>
-              <color name="leaf_private_surface">#231C3D</color>
-              <color name="leaf_warning">#F59E0B</color>
-              <color name="leaf_danger">#EF4444</color>
+              <!-- Verdant Glass: light palette -->
+              <color name="leaf_primary">#0E9F6E</color>
+              <color name="leaf_bg">#F4F8F6</color>
+              <color name="leaf_surface">#FFFFFF</color>
+              <color name="leaf_surface_variant">#E6EFEB</color>
+              <color name="leaf_on_surface">#0F1F1A</color>
+              <color name="leaf_muted">#5B6F68</color>
+              <color name="leaf_on_surface_disabled">#660F1F1A</color>
+              <color name="leaf_private">#6A4BFF</color>
+              <color name="leaf_private_surface">#EFEAFF</color>
           </resources>
           MINIBROWSER_EOF
 
@@ -2706,7 +2413,7 @@ jobs:
           cat > "app/src/main/res/values/strings.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">GhostLeaf</string>
+              <string name="app_name">Leafshield</string>
           </resources>
           MINIBROWSER_EOF
 
@@ -2714,130 +2421,60 @@ jobs:
           cat > "app/src/main/res/values/themes.xml" << 'MINIBROWSER_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <style name="Theme.GhostLeaf" parent="android:Theme.Material.NoActionBar">
+              <style name="Theme.Leafshield" parent="android:Theme.Material.Light.NoActionBar">
                   <item name="android:colorPrimary">@color/leaf_primary</item>
                   <item name="android:colorAccent">@color/leaf_primary</item>
                   <item name="android:windowBackground">@color/leaf_bg</item>
                   <item name="android:statusBarColor">@color/leaf_bg</item>
                   <item name="android:navigationBarColor">@color/leaf_surface</item>
-                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightStatusBar">true</item>
               </style>
           </resources>
           MINIBROWSER_EOF
 
           cat > "build.gradle.kts" << 'MINIBROWSER_EOF'
-          // AGP 9.x includes built-in Kotlin support, so no separate Kotlin plugin is needed.
+          // AGP 9.x includes built-in Kotlin support, so the separate
+          // org.jetbrains.kotlin.android plugin is no longer applied.
           plugins {
               id("com.android.application") version "9.5.3" apply false
-              id("com.android.library") version "9.5.3" apply false
           }
           MINIBROWSER_EOF
 
           mkdir -p "docs"
-          cat > "docs/AUDIT.md" << 'MINIBROWSER_EOF'
-          # Audit of the GhostLeaf specification
-
-          ## Verdict
-          The specification is a strong product vision with honest security language. It is not buildable as one release. It describes a full desktop and Android browser, a password manager, an original filter engine, threat intelligence, passkeys, banking mode, and identity containers. Several of those depend on engine capabilities that have not been verified. The right path is to ship a secure Android browser in phases, and prove each security claim before marketing it.
-
-          ## What the specification gets right
-          - It treats the engine as the foundation and forbids a home-grown renderer.
-          - It requires isolation to be proven, not assumed, and asks for documented gaps.
-          - It separates what the engine provides from what GhostLeaf adds.
-          - It limits claims: it does not promise anonymity, complete YouTube ad removal, or bank safety.
-          - Its lock design is sound: biometrics through system APIs, no stored secrets, relock on background, hidden previews.
-
-          ## Gaps, contradictions and risks
-          | Area | Issue | Recommendation |
-          |---|---|---|
-          | Scope | Desktop, Android, password manager, threat intelligence, passkeys, banking mode, and containers in one spec. | Phase it: Android browser first, then security features one at a time. |
-          | Identity isolation | GeckoView on Android runs one profile per runtime. Separate persistent identities need separate engine profiles or processes, which is unverified. | Prototype isolation before the UI promises it. Until then, offer private tabs only. |
-          | Full Site Isolation | Gecko's Android process model is not confirmed for this build. | Test the shipped engine for process separation and document the result. |
-          | Passkeys | WebAuthn and Credential Manager support in GeckoView is unverified. | Test on Android 13+ devices. Do not advertise passkeys until tested. |
-          | Safe Browsing | Licensing and availability in GeckoView are unconfirmed. | Confirm with Mozilla's terms before shipping. |
-          | Banking mode | The RBI Bank Links source is named, but no refresh or signing process is defined. Unauthenticated domain lists are a risk. | Define signed list updates and a review process. Describe it as a restriction, never as a safety guarantee. |
-          | Filter engine | Writing an original engine is feasible. Community lists are still needed for coverage. | Start with the GhostLeaf rule format and an adapter for the engine's request hooks. |
-          | Stack | Flutter plus Kotlin adds a bridge to every security-sensitive path. | For the Android MVP, use Kotlin only. Revisit Flutter for desktop. |
-          | Platform | "Android 13 and later" is not stated in the build settings. | Set minSdk 33. Done in this build. |
-          | Storage | The spec forbids plaintext passwords, but the current build stores saved logins unencrypted in app-private preferences. | Move to Android Keystore-backed encryption before any password feature ships. |
-          | Incomplete text | The document ends mid-sentence, and it contains an external image link. | Complete the document and replace the image with owned assets. |
-          | Licensing | GeckoView's Mozilla Public License and the store policies are not addressed. | Add a licence review and a privacy policy before release. |
-
-          ## Status of the specification
-          | Section | Status in this build |
-          |---|---|
-          | 3. Browser interface, home screen, bottom navigation | Built: home screen, five-button bottom bar, omnibox security icon. |
-          | 3. Navigation controls | Partial: back, forward, reload, find in page, desktop site, fullscreen, share, downloads. |
-          | 4. Tab management | Partial: grid, close, close all, private tabs, reopen closed tab. Missing: previews, favicons, search, long-press actions. |
-          | 5. Identities | Not built. Only private and normal sessions exist. |
-          | 6. Financial containers and banking mode | Not built. |
-          | 7. App lock | Built: launch lock, background timeout, device credential fallback, screenshot protection. |
-          | 8. Engine and isolation | Not verified. |
-          | 9. Filter engine | Not built beyond the engine's content-blocking events and the tracker-blocking setting. |
-          | 10. Threat intelligence | Partial: local lookalike and punycode heuristics in Leafshield. Missing: Safe Browsing, signed threat data. |
-          | 11. Passwords and passkeys | Partial: saved logins without encryption. Missing: passkeys and encrypted vault. |
-          | 12. Permissions | Partial: Android permission status and shortcuts. Missing: per-site controls. |
-          | 13. Privacy controls | Partial: tracker blocking, private tabs, history and data clearing. |
-
-          ## Recommended next phases
-          1. Harden the Android browser: test on device, fix runtime issues, and add crash reporting.
-          2. Verify engine claims: process isolation, private storage separation, WebAuthn, and content-blocking hooks. Write the results down.
-          3. Encrypt saved logins with the Android Keystore.
-          4. Prototype identity containers against the verified engine behaviour.
-          5. Add the GhostLeaf rule format and signed filter updates.
-          6. Add banking-only mode with a reviewed, signed domain list.
-          7. Consider desktop only after the Android product is stable.
-          MINIBROWSER_EOF
-
-          mkdir -p "docs"
           cat > "docs/DESIGN.md" << 'MINIBROWSER_EOF'
-          # GhostLeaf design system
+          # Leafshield: Verdant Glass design
 
           ## Principles
-          - Dark by default. Calm surfaces, with colour used for state: teal for protection, violet for private, amber for warnings, red for danger.
-          - Thumb-first navigation: primary controls sit in the bottom bar.
-          - Private by default: private identity is visually distinct everywhere it appears.
+          - **Calm, not loud.** Neutral surfaces; green is used only for the protection signal and the progress bar.
+          - **Thumb first.** Navigation controls sit in a bottom bar, within easy reach.
+          - **Private by default.** The shield icon in the address bar shows protection is on.
+          - **Follows the system.** Light and dark palettes switch automatically with the system theme.
 
-          ## Palette
-          | Token | Colour | Use |
+          ## Tokens
+          | Token | Light | Dark |
           |---|---|---|
-          | leaf_bg | #0B0F10 | Main background |
-          | leaf_surface | #141A1C | Toolbar, cards |
-          | leaf_surface_variant | #1F2A2D | Address field, chips |
-          | leaf_primary | #5EEAD4 | Accent, protected state |
-          | leaf_on_surface | #F9FAFB | Primary text |
-          | leaf_muted | #9CA3AF | Secondary text |
-          | leaf_private | #A78BFA | Private identity |
-          | leaf_warning | #F59E0B | Suspicious site, warnings |
-          | leaf_danger | #EF4444 | Dangerous state |
+          | leaf_primary | #0E9F6E | #3DDC97 |
+          | leaf_bg | #F4F8F6 | #0B1210 |
+          | leaf_surface | #FFFFFF | #131D1A |
+          | leaf_surface_variant | #E6EFEB | #1C2A26 |
+          | leaf_on_surface | #0F1F1A | #E6F2EE |
+          | leaf_muted | #5B6F68 | #8AA39B |
+
+          Corners: pills 24dp, tab counter 10dp. Touch targets: at least 40dp.
 
           ## Layout
-          - Top: back, forward, and the address field (security icon, address, clear, reload).
-          - Bottom: Home, Bookmarks, Search, Tabs, More.
-          - Overlays: home, tab switcher, security dashboard, settings, and the lock screen.
+          1. **Address pill** (top): shield, address field, reload.
+          2. **Find bar** (shown on demand).
+          3. **Progress line** (3dp, primary color).
+          4. **Page** (fills the screen).
+          5. **Control bar** (bottom): back, forward, tab count, menu.
 
-          ## Accessibility and motion
-          - Touch targets are at least 48dp. Text uses scalable sp units.
-          - Overlay fades are skipped when the system asks for reduced motion.
-          MINIBROWSER_EOF
+          Fullscreen video hides both the address pill and the control bar.
 
-          mkdir -p "docs"
-          cat > "docs/SECURITY-NOTES.md" << 'MINIBROWSER_EOF'
-          # GhostLeaf security notes (current build)
-
-          ## Implemented
-          - App lock on launch and after the chosen background timeout, using the system biometric prompt with device credential fallback. If the device has no screen lock, GhostLeaf is not locked and the settings say so.
-          - Screenshots and recent-app previews are blocked for the whole app (FLAG_SECURE).
-          - Private tabs: separate private browsing sessions, no history, and they never offer to save passwords.
-          - Lookalike and punycode address warnings through Leafshield.
-
-          ## Not implemented (see AUDIT.md)
-          - Persistent separate identities (containers) and financial containers.
-          - Banking-only mode.
-          - Passkeys and WebAuthn verification.
-          - Local threat-data updates and Safe Browsing.
-          - Verified Full Site Isolation on Android.
-          - Encrypted password storage. Saved passwords currently sit in app-private preferences without encryption.
+          ## Roadmap
+          - Tab switcher as a grid of live previews.
+          - Frosted-glass menu sheet (Android 12+ blur, with a solid fallback).
+          - Animated shield state when trackers are blocked.
           MINIBROWSER_EOF
 
           cat > "gradle.properties" << 'MINIBROWSER_EOF'
@@ -2846,110 +2483,6 @@ jobs:
           org.gradle.caching=true
           android.useAndroidX=true
           android.nonTransitiveRClass=true
-          MINIBROWSER_EOF
-
-          mkdir -p "leafshield"
-          cat > "leafshield/README.md" << 'MINIBROWSER_EOF'
-          # Leafshield
-
-          GhostLeaf's independent security shield engine. This module has no Android or GeckoView dependencies.
-
-          Current contents:
-          - `LookalikeDetector`: flags internationalised (punycode) hosts and one-character typo-squats of protected brands.
-
-          Planned: local threat-data verification, a documented rule format, and the content-filter adapter.
-          MINIBROWSER_EOF
-
-          mkdir -p "leafshield"
-          cat > "leafshield/build.gradle.kts" << 'MINIBROWSER_EOF'
-          plugins {
-              id("com.android.library")
-          }
-
-          android {
-              namespace = "com.ghostleaf.shield"
-              compileSdk {
-                  version = release(37) {
-                      minorApiLevel = 2
-                  }
-              }
-
-              defaultConfig {
-                  minSdk = 33
-              }
-
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-          }
-          MINIBROWSER_EOF
-
-          mkdir -p "leafshield/src/main"
-          cat > "leafshield/src/main/AndroidManifest.xml" << 'MINIBROWSER_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest />
-          MINIBROWSER_EOF
-
-          mkdir -p "leafshield/src/main/java/com/ghostleaf/shield"
-          cat > "leafshield/src/main/java/com/ghostleaf/shield/LookalikeDetector.kt" << 'MINIBROWSER_EOF'
-          package com.ghostleaf.shield
-
-          /**
-           * Leafshield: GhostLeaf's independent security shield engine.
-           *
-           * These are heuristics. A warning asks the user to check the address; it is not a verdict on the site.
-           * Pure Kotlin with no Android or engine dependencies, so it can be unit tested on its own.
-           */
-          object LookalikeDetector {
-
-              sealed class Assessment(val description: String, val isSuspicious: Boolean) {
-                  object Safe : Assessment("", false)
-                  object Punycode : Assessment("Internationalised domain name", true)
-                  class Lookalike(val brand: String) : Assessment("Possible lookalike of $brand", true)
-              }
-
-              /** Commonly imitated brands. Extend this from a reviewed, versioned list. */
-              private val protectedBrands = listOf(
-                  "google", "paypal", "amazon", "apple", "microsoft", "facebook",
-                  "instagram", "netflix", "youtube", "whatsapp", "github"
-              )
-
-              fun assess(url: String): Assessment {
-                  val host = hostOf(url)
-                  if (host.isEmpty()) return Assessment.Safe
-                  if (host.split('.').any { it.startsWith("xn--") }) return Assessment.Punycode
-
-                  val label = host.removePrefix("www.").substringBefore('.')
-                  if (label.length < 4) return Assessment.Safe
-
-                  for (brand in protectedBrands) {
-                      // One character away from a brand is the classic typo-squat pattern, e.g. "paypa1"
-                      if (label != brand && editDistance(label, brand) == 1) return Assessment.Lookalike(brand)
-                  }
-                  return Assessment.Safe
-              }
-
-              fun hostOf(url: String): String {
-                  val afterScheme = url.trim().lowercase().substringAfter("://", "")
-                  return afterScheme.substringBefore('/').substringBefore('?').substringBefore(':')
-              }
-
-              private fun editDistance(a: String, b: String): Int {
-                  val row = IntArray(b.length + 1) { it }
-                  for (i in 1..a.length) {
-                      var previous = row[0]
-                      row[0] = i
-                      for (j in 1..b.length) {
-                          val old = row[j]
-                          val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                          row[j] = minOf(row[j] + 1, row[j - 1] + 1, previous + cost)
-                          previous = old
-                      }
-                  }
-                  return row[b.length]
-              }
-          }
           MINIBROWSER_EOF
 
           cat > "settings.gradle.kts" << 'MINIBROWSER_EOF'
@@ -2969,9 +2502,8 @@ jobs:
                   maven { url = uri("https://maven.mozilla.org/maven2/") }
               }
           }
-          rootProject.name = "GhostLeaf"
+          rootProject.name = "MiniBrowser"
           include(":app")
-          include(":leafshield")
           MINIBROWSER_EOF
 
 

@@ -9218,7 +9218,20 @@ jobs:
         run: flutter test
       - name: Run native Kotlin security-policy tests
         working-directory: android
-        run: ./gradlew testDebugUnitTest --no-daemon
+        # Maven Central sometimes answers HTTP 429 (rate limited) while Gradle resolves plugins.
+        # Retry with a growing pause instead of failing the whole build on a transient error.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew testDebugUnitTest --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "::warning::Gradle attempt $attempt failed (often a transient rate limit). Retrying in $((attempt * 60))s."
+              sleep $((attempt * 60))
+            fi
+          done
+          echo "::error::Gradle failed after 5 attempts"
+          exit 1
 
       - name: Resolve version
         id: ver

@@ -40,7 +40,8 @@ jobs:
     name: 1. Core Security, Manifest & Unit Tests
     runs-on: ubuntu-latest
     outputs:
-      root: ${{ steps.locate.outputs.root }}
+      source_mode: ${{ steps.locate.outputs.source_mode }}
+      source_path: ${{ steps.locate.outputs.source_path }}
       has_probe: ${{ steps.locate.outputs.has_probe }}
     steps:
       - name: Checkout repository
@@ -54,38 +55,65 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Locate LeafShield directory
+      - name: Locate LeafShield directory (or auto-extract LeafShield*.zip)
         id: locate
         shell: bash
         run: |
-          if [ -f "extension/manifest.json" ]; then
-            ROOT="."
-          elif [ -f "LeafShield-GeckoView-Integration/extension/manifest.json" ]; then
-            ROOT="LeafShield-GeckoView-Integration"
+          set -euo pipefail
+          FOUND_MANIFEST=$(find . -maxdepth 5 -not -path './.git/*' -path '*/extension/manifest.json' | sort | head -n 1 || true)
+
+          if [ -n "$FOUND_MANIFEST" ]; then
+            ROOT=$(dirname "$(dirname "$FOUND_MANIFEST")")
+            echo "source_mode=dir" >> "$GITHUB_OUTPUT"
+            echo "source_path=$ROOT" >> "$GITHUB_OUTPUT"
+            echo "work_root=$ROOT" >> "$GITHUB_OUTPUT"
+            echo "Found extracted LeafShield root: $ROOT"
           else
-            echo "::error::Could not locate LeafShield extension/manifest.json"
-            exit 1
+            FOUND_ZIP=$(find . -maxdepth 3 -not -path './.git/*' -iname '*leafshield*.zip' | sort -r | head -n 1 || true)
+            if [ -n "$FOUND_ZIP" ]; then
+              echo "Found LeafShield archive: $FOUND_ZIP — extracting automatically..."
+              EXTRACT_DIR="$RUNNER_TEMP/leafshield-extracted"
+              rm -rf "$EXTRACT_DIR"
+              mkdir -p "$EXTRACT_DIR"
+              unzip -q "$FOUND_ZIP" -d "$EXTRACT_DIR"
+              EXTRACTED_MANIFEST=$(find "$EXTRACT_DIR" -maxdepth 5 -path '*/extension/manifest.json' | sort | head -n 1 || true)
+              if [ -z "$EXTRACTED_MANIFEST" ]; then
+                echo "::error::Extracted $FOUND_ZIP but still could not find extension/manifest.json inside it."
+                find "$EXTRACT_DIR" -maxdepth 4
+                exit 1
+              fi
+              ROOT=$(dirname "$(dirname "$EXTRACTED_MANIFEST")")
+              echo "source_mode=zip" >> "$GITHUB_OUTPUT"
+              echo "source_path=$FOUND_ZIP" >> "$GITHUB_OUTPUT"
+              echo "work_root=$ROOT" >> "$GITHUB_OUTPUT"
+              echo "Auto-extracted LeafShield root: $ROOT"
+            else
+              echo "::error::Could not find extension/manifest.json or any *LeafShield*.zip in this repository."
+              echo "Top-level repository files:"
+              find . -maxdepth 3 -not -path './.git*' | sort
+              echo ""
+              echo "Fix: Upload LeafShield-GeckoView-Complete-v2.0.0.zip (or extract its files) into your repository and re-run."
+              exit 1
+            fi
           fi
-          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
           if [ -d "$ROOT/android-host-probe" ] && [ -f "$ROOT/probe-extension/manifest.json" ]; then
             echo "has_probe=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_probe=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "Detected LeafShield root: $ROOT"
 
       - name: Verify SHA-256 checksums (core engine & host files)
         shell: bash
         run: |
-          ROOT="${{ steps.locate.outputs.root }}"
+          ROOT="${{ steps.locate.outputs.work_root }}"
           if [ -f "$ROOT/SHA256SUMS.txt" ]; then
             grep -E 'LeafShield-GeckoView-Integration/(extension|android-host|tests|probe-extension)/' "$ROOT/SHA256SUMS.txt" > /tmp/core.sha256 || true
             if [ -s /tmp/core.sha256 ]; then
-              if [ "$ROOT" = "." ]; then
+              (
+                cd "$ROOT"
                 sed 's|  LeafShield-GeckoView-Integration/|  ./|' /tmp/core.sha256 | sha256sum -c -
-              else
-                sha256sum -c /tmp/core.sha256
-              fi
+              )
             fi
           else
             echo "No SHA256SUMS.txt found; skipping checksum step."
@@ -94,7 +122,7 @@ jobs:
       - name: Audit extension manifest CSP & script inventory
         shell: bash
         run: |
-          ROOT="${{ steps.locate.outputs.root }}"
+          ROOT="${{ steps.locate.outputs.work_root }}"
           node -e "
             const fs = require('node:fs');
             const path = require('node:path');
@@ -120,7 +148,7 @@ jobs:
       - name: Run LeafShield security & contract tests
         shell: bash
         run: |
-          ROOT="${{ steps.locate.outputs.root }}"
+          ROOT="${{ steps.locate.outputs.work_root }}"
           node --test "$ROOT/tests/leafshield.test.js"
 
   compile-host:
@@ -145,10 +173,25 @@ jobs:
           gradle-version: '8.11.1'
           cache-provider: basic
 
-      - name: Resolve GeckoView version from Mozilla Maven
+      - name: Prepare LeafShield source & resolve GeckoView version
         id: gv
         shell: bash
         run: |
+          set -euo pipefail
+          MODE="${{ needs.core-tests.outputs.source_mode }}"
+          SRC="${{ needs.core-tests.outputs.source_path }}"
+          if [ "$MODE" = "zip" ]; then
+            EXTRACT_DIR="$RUNNER_TEMP/leafshield-extracted"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$SRC" -d "$EXTRACT_DIR"
+            EXTRACTED_MANIFEST=$(find "$EXTRACT_DIR" -maxdepth 5 -path '*/extension/manifest.json' | sort | head -n 1)
+            WORK_ROOT=$(dirname "$(dirname "$EXTRACTED_MANIFEST")")
+          else
+            WORK_ROOT="$PWD/$SRC"
+          fi
+          echo "work_root=$WORK_ROOT" >> "$GITHUB_OUTPUT"
+
           ARTIFACT="${{ inputs.geckoview_artifact || 'geckoview-arm64-v8a' }}"
           REQ_VER="${{ inputs.geckoview_version || 'auto' }}"
           if [ "$REQ_VER" = "auto" ] || [ -z "$REQ_VER" ]; then
@@ -163,7 +206,7 @@ jobs:
       - name: Stage isolated Android library project
         shell: bash
         run: |
-          ROOT="$PWD/${{ needs.core-tests.outputs.root }}"
+          ROOT="${{ steps.gv.outputs.work_root }}"
           STAGE="$RUNNER_TEMP/leafshield-host-compile"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/app/src/main/java/org/leafshield/geckoview"
@@ -260,10 +303,25 @@ jobs:
           gradle-version: '8.11.1'
           cache-provider: basic
 
-      - name: Resolve GeckoView version from Mozilla Maven
+      - name: Prepare LeafShield source & resolve GeckoView version
         id: gv
         shell: bash
         run: |
+          set -euo pipefail
+          MODE="${{ needs.core-tests.outputs.source_mode }}"
+          SRC="${{ needs.core-tests.outputs.source_path }}"
+          if [ "$MODE" = "zip" ]; then
+            EXTRACT_DIR="$RUNNER_TEMP/leafshield-extracted"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$SRC" -d "$EXTRACT_DIR"
+            EXTRACTED_MANIFEST=$(find "$EXTRACT_DIR" -maxdepth 5 -path '*/extension/manifest.json' | sort | head -n 1)
+            WORK_ROOT=$(dirname "$(dirname "$EXTRACTED_MANIFEST")")
+          else
+            WORK_ROOT="$PWD/$SRC"
+          fi
+          echo "work_root=$WORK_ROOT" >> "$GITHUB_OUTPUT"
+
           ARTIFACT="${{ inputs.geckoview_artifact || 'geckoview-arm64-v8a' }}"
           REQ_VER="${{ inputs.geckoview_version || 'auto' }}"
           if [ "$REQ_VER" = "auto" ] || [ -z "$REQ_VER" ]; then
@@ -278,7 +336,7 @@ jobs:
       - name: Stage Probe Android app with production LeafShield modules
         shell: bash
         run: |
-          ROOT="$PWD/${{ needs.core-tests.outputs.root }}"
+          ROOT="${{ steps.gv.outputs.work_root }}"
           STAGE="$RUNNER_TEMP/leafshield-runtime-probe"
           rm -rf "$STAGE"
           cp -r "$ROOT/android-host-probe" "$STAGE"
